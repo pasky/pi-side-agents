@@ -13,10 +13,11 @@ Keys: `j/k` move, `J/K` next/prev project, `g/G` top/bottom, `C-d/C-u` half page
 
 | File | Role |
 |---|---|
-| `tmux-agent-state.ts` | pi extension: publishes `@agent_state` (`working`/`done`/`idle`) and `@agent_since` as tmux window options |
+| `tmux-agent-state.ts` | pi extension: publishes `@agent_state` (`working`/`done`/`idle`), `@agent_since` and `@pi_session` as tmux window options |
 | `tmux-agent-seen` | tmux hook helper: turns `done` into `idle` once you've visited the window |
 | `tmux-switch` | the popup (Python via `uv run --script`, driving `fzf`) |
 | `tmux-switch-action` | fast per-keystroke helper for fzf; must be in the same directory as `tmux-switch` |
+| `tmux-snapshot` | snapshots windows on every popup; `restore` brings them back after a reboot, `topics` lists in-flight work (below) |
 
 Requires `tmux` ≥ 3.3 (`display-popup -B`), a recent `fzf` (tested with 0.74; uses `--gutter`), and `uv`.
 
@@ -26,7 +27,7 @@ Requires `tmux` ≥ 3.3 (`display-popup -B`), a recent `fzf` (tested with 0.74; 
 
    ```bash
    d=$(npm root -g)/pi-side-agents/contrib/tmux-switch   # or wherever your copy lives
-   ln -s "$d"/tmux-switch "$d"/tmux-switch-action "$d"/tmux-agent-seen ~/bin/
+   ln -s "$d"/tmux-switch "$d"/tmux-switch-action "$d"/tmux-snapshot "$d"/tmux-agent-seen ~/bin/
    ```
 
 2. Load the extension in pi, e.g. by symlinking it into `~/.pi/agent/extensions/`:
@@ -49,3 +50,29 @@ Requires `tmux` ≥ 3.3 (`display-popup -B`), a recent `fzf` (tested with 0.74; 
    ```
 
    Then run `tmux source ~/.tmux.conf`.
+
+## Reboot recovery and in-flight topics: `tmux-snapshot`
+
+Every time the popup opens, `tmux-switch` runs `tmux-snapshot save` in the background. It records every window of every session: cwd, project, kind, and how to bring it back:
+
+| kind | recorded | restored as |
+|---|---|---|
+| `pi` | session file (`@pi_session`, set by `tmux-agent-state.ts`) and summary | `pi --session <file>`. Without a recorded file: `pi --continue` if it was the only pi in that cwd, else `pi --resume` typed but not run |
+| `side-agent` | agent id, parent, session file | skipped. Run `/agent-resume` in the parent pi so the agent is tracked again. `--side-agents=plain` starts an untracked `pi --session` in the worktree instead |
+| `cmd` | foreground command line (from `/proc`) | typed into the shell. Run only with `--run-cmds` |
+| `shell` | cwd | a shell in that cwd |
+
+```bash
+tmux-snapshot list                    # saved snapshots
+tmux-snapshot topics                  # in-flight topics as markdown, grouped by project
+tmux-snapshot restore -n              # after a reboot: what would be recreated
+tmux-snapshot restore                 # ... and do it (asks first; -y to skip)
+```
+
+Snapshots go to `${XDG_STATE_HOME:-~/.local/state}/tmux-snapshot/`. There is one `server-<start time>.json` per tmux server lifetime, overwritten on each save. A new `history/<timestamp>.json` is written whenever the window layout changes, and the newest 200 are kept. By default `restore` uses the newest snapshot from an *earlier* tmux server, so opening the popup after a reboot doesn't make the pre-reboot snapshot unreachable. `restore` skips windows that are already present (same pi session, or same index and cwd), so you can run it again safely.
+
+Restored pis come back idle. Each one rereads its session file, so nothing is lost except in-progress turns. Windows of pis started before `tmux-agent-state.ts` published `@pi_session` have no session file until you `/reload` them.
+
+Caveat: a restored parent pi marks its side agents `crashed` once it sees their windows are gone. That is accurate after a reboot, and `/agent-resume` takes over crashed records. For the same reason, never test `restore` against a scratch tmux server while the real agents are running: the restored parents check the scratch server, don't find the live agents' windows there, and mark the live agents `crashed`.
+
+The `cmd` detection reads `/proc`, so it works on Linux only.

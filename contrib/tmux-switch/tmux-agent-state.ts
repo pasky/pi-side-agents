@@ -5,6 +5,7 @@ import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
  * Publish this pi's activity as tmux window user options, for tmux-switch:
  *   @agent_state = working | done | idle   (done = finished, not yet looked at)
  *   @agent_since = unix seconds of the last state change
+ *   @pi_session  = this pi's session file, so tmux-snapshot can resume it after a reboot
  * The done -> idle transition on viewing is done by a tmux session-window-changed hook
  * (tmux-agent-seen). See README.md in this directory.
  * No-op outside tmux and in non-TUI modes.
@@ -33,6 +34,9 @@ export default function (pi: ExtensionAPI) {
 		if (ctx?.mode !== "tui") return;
 		enabled = true;
 		last = undefined;
+		const file = ctx.sessionManager?.getSessionFile?.();
+		if (file) tmux("set-option", "-w", "-t", pane, "@pi_session", file);
+		else tmux("set-option", "-wu", "-t", pane, "@pi_session");
 		publish(ctx.isIdle?.() === false ? "working" : "idle");
 	});
 
@@ -47,7 +51,7 @@ export default function (pi: ExtensionAPI) {
 		enabled = false;
 		// sync: the process may be about to exit
 		try {
-			execFileSync("tmux", ["set-option", "-wu", "-t", pane, "@agent_state", ";", "set-option", "-wu", "-t", pane, "@agent_since"], { timeout: 1000, stdio: "ignore" });
+			execFileSync("tmux", ["set-option", "-wu", "-t", pane, "@agent_state", ";", "set-option", "-wu", "-t", pane, "@agent_since", ";", "set-option", "-wu", "-t", pane, "@pi_session"], { timeout: 1000, stdio: "ignore" });
 		} catch {
 			/* best effort */
 		}

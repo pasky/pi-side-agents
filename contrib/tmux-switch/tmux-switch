@@ -148,6 +148,11 @@ class Win:
     agent_id: str = ""      # pi-side-agents agent id ("" = not a side agent / unknown)
     parent_agent: str = ""  # agent id of the spawning side agent ("" = spawned by a main session)
     parent_win: str = ""    # tmux window id of the spawning session, when tagged
+    session: str = ""
+    root: str = ""          # project root (worktrees folded into their repo)
+    pane_pid: int = 0
+    pi_session: str = ""    # pi session file, published by tmux-agent-state.ts
+    auto_rename: bool = True
 
 
 def tree_order(wins: list[Win], root: str) -> list[tuple[Win, str, int, bool]]:
@@ -202,35 +207,44 @@ def tree_order(wins: list[Win], root: str) -> list[tuple[Win, str, int, bool]]:
     return out
 
 
-def build(session: str) -> tuple[list[str], int, list[tuple[str, int]]]:
+def collect(session: str | None) -> list[Win]:
+    """Windows of a tmux session (None = all sessions), with project roots and side-agent ids resolved."""
     fmt = SEP.join([
         "#{window_index}", "#{window_name}", "#{window_active}", "#{pane_current_command}",
         "#{pane_current_path}", "#{@agent_state}", "#{@agent_since}", "#{window_bell_flag}", "#{pane_title}",
         "#{window_id}", "#{@side_agent_id}", "#{@side_agent_parent}", "#{@side_agent_parent_window}",
+        "#{session_name}", "#{pane_pid}", "#{@pi_session}", "#{automatic-rename}",
     ])
+    target = ["-t", session] if session is not None else ["-a"]
     wins: list[Win] = []
-    for l in tmux("list-windows", "-t", session, "-F", fmt).split("\n"):
+    for l in tmux("list-windows", *target, "-F", fmt).split("\n"):
         r = l.split(SEP)
-        if len(r) != 13:
+        if len(r) != 17:
             continue
-        idx, name, active, cmd, path, state, since, bell, title, wid, agent_id, parent_agent, parent_win = r
+        (idx, name, active, cmd, path, state, since, bell, title, wid, agent_id, parent_agent, parent_win,
+         sess, pane_pid, pi_session, auto_rename) = r
         # tmux appends " (deleted)" when the pane's cwd was removed (e.g. a finished side-agent worktree)
         gone = path.endswith(DELETED)
         if gone:
             path = path[: -len(DELETED)]
         wins.append(Win(int(idx), wid, name, active == "1", cmd, path, state, since, bell == "1", title, gone,
-                        agent_id, parent_agent, parent_win))
+                        agent_id, parent_agent, parent_win, sess, "", int(pane_pid or 0), pi_session,
+                        auto_rename != "0"))
     paths = sorted({w.path for w in wins})
     with ThreadPoolExecutor(max_workers=16) as ex:
         roots = dict(zip(paths, ex.map(project_root, paths)))
     registries = {root: load_registry(root) for root in set(roots.values())}
-
-    groups: dict[str, list[Win]] = {}
     for w in wins:
-        root = roots[w.path]
+        w.root = roots[w.path]
         if not w.agent_id:  # window not tagged by pi-side-agents (older version): fall back to its registry
-            w.agent_id, w.parent_agent = registries[root].get(w.wid, ("", ""))
-        groups.setdefault(root, []).append(w)
+            w.agent_id, w.parent_agent = registries[w.root].get(w.wid, ("", ""))
+    return wins
+
+
+def build(session: str) -> tuple[list[str], int, list[tuple[str, int]]]:
+    groups: dict[str, list[Win]] = {}
+    for w in collect(session):
+        groups.setdefault(w.root, []).append(w)
 
     def gkey(root: str):
         return (root != HOME, pretty_path(root).lower())
@@ -312,6 +326,11 @@ def main() -> None:
         preview(args[1], args[2])
         return
     session = args[0] if args and "#{" not in args[0] else tmux("display-message", "-p", "#{session_name}").strip()
+    # snapshot all windows for reboot recovery (tmux-snapshot), in the background
+    snap = os.path.join(os.path.dirname(os.path.realpath(sys.argv[0])), "tmux-snapshot")
+    if os.access(snap, os.X_OK):
+        subprocess.Popen([snap, "save"], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                         stderr=subprocess.DEVNULL, start_new_session=True)
     lines, cur_pos, meta = build(session)
     me = os.path.abspath(sys.argv[0])
     q = lambda s: "'" + s.replace("'", "'\\''") + "'"

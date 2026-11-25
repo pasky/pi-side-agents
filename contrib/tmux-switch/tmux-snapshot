@@ -1,0 +1,361 @@
+#!/usr/bin/env -S uv run --script --quiet
+# /// script
+# requires-python = ">=3.10"
+# ///
+"""Snapshot the tmux windows (with their pi sessions) to disk, and roughly restore them after a reboot.
+
+  tmux-snapshot save                 snapshot all sessions now (tmux-switch does this on every popup)
+  tmux-snapshot list                 saved snapshots, newest first
+  tmux-snapshot topics [SNAPSHOT]    in-flight topics as markdown, by project (default: live state)
+  tmux-snapshot restore [SNAPSHOT] [-n] [-y] [--run-cmds] [--side-agents=skip|plain]
+                                     recreate windows from a snapshot (default: newest one taken
+                                     under a previous tmux server, i.e. before the reboot)
+
+SNAPSHOT is a file path, or a prefix of a file name in the snapshot dir.
+
+Snapshots live in ${XDG_STATE_HOME:-~/.local/state}/tmux-snapshot/:
+  server-<tmux start time>.json   latest snapshot of each tmux server lifetime (overwritten)
+  history/<timestamp>.json        one per change of the window layout (pruned to the newest 200)
+
+Restore per window kind:
+  pi          new window in the same cwd, runs `pi --session <file>` (file from @pi_session, which
+              tmux-agent-state.ts publishes); without it `pi --continue` if it was the only pi in
+              that cwd, else `pi --resume` is typed but not run
+  side-agent  skipped by default: resume it with /agent-resume in the parent pi session so it is
+              tracked again; --side-agents=plain runs a plain untracked `pi --session` in the worktree
+  cmd         the foreground command line is typed into the shell, run only with --run-cmds
+  shell       just the shell in the same cwd
+Windows whose pi session is already open, or that already exist with the same index and
+cwd, are skipped, so restore can be rerun.
+"""
+
+import datetime
+import importlib.machinery
+import importlib.util
+import json
+import os
+import re
+import shlex
+import socket
+import subprocess
+import sys
+import tempfile
+import time
+
+sys.dont_write_bytecode = True
+HERE = os.path.dirname(os.path.realpath(sys.argv[0]))
+_loader = importlib.machinery.SourceFileLoader("tmux_switch", os.path.join(HERE, "tmux-switch"))
+ts = importlib.util.module_from_spec(importlib.util.spec_from_loader("tmux_switch", _loader))
+_loader.exec_module(ts)
+
+STATE_DIR = os.path.join(os.environ.get("XDG_STATE_HOME") or os.path.join(ts.HOME, ".local", "state"), "tmux-snapshot")
+HISTORY_DIR = os.path.join(STATE_DIR, "history")
+HISTORY_KEEP = 200
+SHELLS = {"bash", "zsh", "sh", "fish", "dash"}
+VOLATILE = ("active", "agent_state", "agent_since")  # changes to these alone don't make a new history entry
+LAUNCH_SESSION_RE = re.compile(r"^SESSION_FILE='([^']*)'$", re.M)
+
+
+# ---------------------------------------------------------------- save
+
+def foreground_cmdline(pane_pid: int) -> list[str]:
+    """argv of the pane's foreground process group leader; [] when the shell itself is in the foreground."""
+    try:
+        with open(f"/proc/{pane_pid}/stat") as f:
+            tpgid = int(f.read().rsplit(")", 1)[1].split()[5])
+        if tpgid <= 0 or tpgid == pane_pid:
+            return []
+        with open(f"/proc/{tpgid}/cmdline", "rb") as f:
+            raw = f.read()
+    except (OSError, ValueError, IndexError):
+        return []
+    argv = [a.decode(errors="replace") for a in raw.split(b"\0")]
+    while argv and not argv[-1].strip():
+        argv.pop()
+    if len(argv) == 1:  # process title rewritten in place (pi does this): "pi" + padding
+        argv = argv[0].split()[:1]
+    return argv
+
+
+def launch_session_file(cmdline: list[str]) -> str:
+    """Session file of a side agent, from the SESSION_FILE= line of its launch.sh."""
+    launch = next((a for a in cmdline if a.endswith("/launch.sh")), "")
+    try:
+        with open(launch) as f:
+            m = LAUNCH_SESSION_RE.search(f.read())
+    except OSError:
+        return ""
+    return m.group(1) if m else ""
+
+
+def window_record(w) -> dict:
+    cmdline = foreground_cmdline(w.pane_pid) if w.pane_pid else []
+    # judged by the foreground process: pi options/titles can be stale after pi died
+    if not cmdline or (len(cmdline) == 1 and os.path.basename(cmdline[0]).lstrip("-") in SHELLS):
+        kind = "shell"
+    elif w.agent_id or any(a.endswith("/launch.sh") for a in cmdline):
+        kind = "side-agent"
+    elif w.pi_session or w.cmd == "pi" or w.title.startswith("π - "):
+        kind = "pi"
+    else:
+        kind = "cmd"
+    pi_session = w.pi_session or (launch_session_file(cmdline) if kind == "side-agent" else "")
+    return {
+        "session": w.session, "index": w.idx, "id": w.wid, "name": w.name, "auto_rename": w.auto_rename,
+        "active": w.active, "path": w.path, "dir_gone": w.gone, "project": w.root, "kind": kind,
+        "cmd": w.cmd, "cmdline": cmdline if kind == "cmd" else [],
+        "pi_session": pi_session, "pi_summary": ts.pi_summary(w.title),
+        "agent_state": w.state, "agent_since": w.since,
+        "side_agent": {"id": w.agent_id, "parent": w.parent_agent, "parent_window": w.parent_win} if kind == "side-agent" else None,
+    }
+
+
+def server_info() -> dict:
+    pid, start = (ts.tmux("display-message", "-p", "#{pid} #{start_time}").split() + ["", ""])[:2]
+    return {"pid": pid, "start_time": start}
+
+
+def take() -> dict:
+    now = time.time()
+    return {
+        "version": 1,
+        "saved_at": datetime.datetime.fromtimestamp(now).astimezone().isoformat(timespec="seconds"),
+        "saved_ts": int(now),
+        "host": socket.gethostname(),
+        "server": server_info(),
+        "windows": [window_record(w) for w in sorted(ts.collect(None), key=lambda w: (w.session, w.idx))],
+    }
+
+
+def write_json(path: str, data: dict) -> None:
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=os.path.dirname(path), prefix=".tmp-")
+    with os.fdopen(fd, "w") as f:
+        json.dump(data, f, indent=1, ensure_ascii=False)
+        f.write("\n")
+    os.replace(tmp, path)
+
+
+def layout(snap: dict) -> list[dict]:
+    return [{k: v for k, v in w.items() if k not in VOLATILE} for w in snap["windows"]]
+
+
+def save() -> str:
+    snap = take()
+    if not snap["windows"] or not snap["server"]["start_time"]:
+        sys.exit("tmux-snapshot: no tmux server / windows, nothing saved")
+    path = os.path.join(STATE_DIR, f"server-{snap['server']['start_time']}.json")
+    write_json(path, snap)
+    hist = sorted(f for f in os.listdir(HISTORY_DIR) if f.endswith(".json")) if os.path.isdir(HISTORY_DIR) else []
+    last = load(os.path.join(HISTORY_DIR, hist[-1])) if hist else None
+    if last is None or layout(last) != layout(snap):
+        stamp = time.strftime("%Y%m%d-%H%M%S", time.localtime(snap["saved_ts"]))
+        write_json(os.path.join(HISTORY_DIR, f"{stamp}.json"), snap)
+        hist.append(f"{stamp}.json")
+        for old in hist[:-HISTORY_KEEP]:
+            os.unlink(os.path.join(HISTORY_DIR, old))
+    return path
+
+
+# ---------------------------------------------------------------- load / list
+
+def load(path: str) -> dict | None:
+    try:
+        with open(path) as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return None
+
+
+def server_snapshots() -> list[str]:
+    """server-*.json paths, newest saved first."""
+    try:
+        files = [os.path.join(STATE_DIR, f) for f in os.listdir(STATE_DIR) if f.startswith("server-") and f.endswith(".json")]
+    except OSError:
+        return []
+    return sorted(files, key=lambda p: (load(p) or {}).get("saved_ts", 0), reverse=True)
+
+
+def resolve(arg: str | None, *, previous_server: bool) -> str:
+    if arg:
+        if os.path.exists(arg):
+            return arg
+        for d in (STATE_DIR, HISTORY_DIR):
+            hits = sorted(f for f in os.listdir(d) if f.startswith(arg)) if os.path.isdir(d) else []
+            if hits:
+                return os.path.join(d, hits[-1])
+        sys.exit(f"tmux-snapshot: no snapshot matching {arg!r}")
+    files = server_snapshots()
+    if previous_server:
+        cur = server_info()["start_time"]
+        files = [p for p in files if (load(p) or {}).get("server", {}).get("start_time") != cur]
+    if not files:
+        sys.exit("tmux-snapshot: no snapshot" + (" from a previous tmux server" if previous_server else "") + f" in {STATE_DIR}")
+    return files[0]
+
+
+def cmd_list() -> None:
+    cur = server_info()["start_time"]
+    rows = [(p, load(p)) for p in server_snapshots()]
+    rows += [(os.path.join(HISTORY_DIR, f), None) for f in sorted(os.listdir(HISTORY_DIR), reverse=True)] if os.path.isdir(HISTORY_DIR) else []
+    for p, snap in rows:
+        snap = snap or load(p)
+        if not snap:
+            continue
+        kinds: dict[str, int] = {}
+        for w in snap["windows"]:
+            kinds[w["kind"]] = kinds.get(w["kind"], 0) + 1
+        mark = " (current server)" if p.startswith(os.path.join(STATE_DIR, "server-")) and snap["server"]["start_time"] == cur else ""
+        print(f"{snap['saved_at']}  {len(snap['windows']):>3} windows ({', '.join(f'{n} {k}' for k, n in sorted(kinds.items()))})  {p}{mark}")
+
+
+# ---------------------------------------------------------------- topics
+
+def cmd_topics(snap: dict) -> None:
+    """In-flight topics: pi windows grouped by project, side agents nested under their parent."""
+    print(f"# In-flight topics ({snap['saved_at']})\n")
+    groups: dict[str, list[dict]] = {}
+    for w in snap["windows"]:
+        if w["kind"] in ("pi", "side-agent"):
+            groups.setdefault(w["project"], []).append(w)
+    by_agent = {w["side_agent"]["id"]: w for ws in groups.values() for w in ws if w.get("side_agent")}
+
+    def line(w: dict, indent: int) -> str:
+        state = w["agent_state"] or "-"
+        a = ts.age(w["agent_since"]) if w["agent_since"] else ""
+        what = w["pi_summary"] or "(no summary)"
+        tag = f" `{w['side_agent']['id']}`" if w.get("side_agent") else ""
+        return f"{'  ' * indent}- [{state}{' ' + a if a else ''}] #{w['index']}{tag} {what}"
+
+    for root in sorted(groups, key=lambda r: (r != ts.HOME, ts.pretty_path(r).lower())):
+        print(f"## {ts.pretty_path(root)}\n")
+        ws = groups[root]
+        ids = {w["id"] for w in ws}
+
+        def parent(w: dict) -> dict | None:
+            sa = w.get("side_agent") or {}
+            p = next((x for x in ws if x["id"] == sa.get("parent_window")), None) if sa.get("parent_window") in ids else None
+            return p or by_agent.get(sa.get("parent") or "")
+
+        def walk(w: dict, depth: int) -> None:
+            print(line(w, depth))
+            for k in ws:
+                if k is not w and parent(k) is w:
+                    walk(k, depth + 1)
+
+        for w in ws:
+            if parent(w) is None:
+                walk(w, 0)
+        print()
+
+
+# ---------------------------------------------------------------- restore
+
+def restore(snap: dict, *, dry_run: bool, yes: bool, run_cmds: bool, side_agents: str) -> None:
+    live = ts.collect(None) if server_info()["start_time"] else []
+    open_sessions = {w.pi_session for w in live if w.pi_session}
+    live_keys = {(w.session, w.idx, w.path) for w in live}
+    live_sessions = {w.session for w in live}
+    pis_per_cwd: dict[str, int] = {}
+    for w in snap["windows"]:
+        if w["kind"] in ("pi", "side-agent"):
+            pis_per_cwd[w["path"]] = pis_per_cwd.get(w["path"], 0) + 1
+    plan: list[tuple[dict, str, str | None, bool]] = []  # (window, what, keys to type, press Enter)
+    skipped: list[str] = []
+    for w in snap["windows"]:
+        label = f"{w['session']}:{w['index']} {w['name']} ({ts.pretty_path(w['path'])})"
+        if (w["session"], w["index"], w["path"]) in live_keys:
+            skipped.append(f"{label}: already there")
+            continue
+        if w["pi_session"] and w["pi_session"] in open_sessions:
+            skipped.append(f"{label}: pi session already open")
+            continue
+        kind = w["kind"]
+        if kind == "side-agent" and side_agents == "skip":
+            sa = w.get("side_agent") or {}
+            parent = next((p for p in snap["windows"] if p["id"] == sa.get("parent_window")), None)
+            where = f" in {parent['session']}:{parent['index']} ({parent['pi_summary'] or parent['name']})" if parent else ""
+            skipped.append(f"{label}: side agent {sa.get('id') or '?'} — /agent-resume{where}")
+            continue
+        if kind in ("pi", "side-agent"):
+            if w["pi_session"] and os.path.exists(w["pi_session"]):
+                plan.append((w, f"pi --session …/{os.path.basename(w['pi_session'])}", f"pi --session {shlex.quote(w['pi_session'])}", True))
+            elif pis_per_cwd[w["path"]] == 1:  # the only pi here: its session is the cwd's newest
+                plan.append((w, "pi --continue (session file unknown, only pi in this cwd)", "pi --continue", True))
+            else:
+                plan.append((w, "pi --resume (typed only: session file unknown)", "pi --resume", False))
+        elif kind == "cmd" and w["cmdline"]:
+            c = shlex.join(w["cmdline"])
+            plan.append((w, c + ("" if run_cmds else "  (typed only)"), c, run_cmds))
+        else:
+            plan.append((w, "shell", None, False))
+
+    print(f"Snapshot {snap['saved_at']} ({snap['host']}), {len(snap['windows'])} windows\n")
+    for w, what, _, _ in plan:
+        cwd = w["path"] if os.path.isdir(w["path"]) else f"{ts.HOME} (gone: {w['path']})"
+        summary = f"  — {w['pi_summary']}" if w["pi_summary"] else ""
+        print(f"  + {w['session']}:{w['index']:<3} {w['name']:<28} {ts.pretty_path(cwd)}: {what}{summary}")
+    for s in skipped:
+        print(f"  - {s}")
+    if not plan or dry_run:
+        return
+    if not yes:
+        if not sys.stdin.isatty():
+            sys.exit("\nnot a tty: pass -y to restore")
+        if input(f"\nRestore {len(plan)} windows? [y/N] ").strip().lower() not in ("y", "yes"):
+            return
+
+    for w, _, keys, enter in plan:
+        sess = w["session"]
+        cwd = w["path"] if os.path.isdir(w["path"]) else ts.HOME
+        name = [] if w["auto_rename"] else ["-n", w["name"]]
+        if sess not in live_sessions:
+            r = subprocess.run(["tmux", "new-session", "-d", "-s", sess, "-c", cwd, *name, "-P", "-F", "#{window_id}"],
+                               capture_output=True, text=True)
+            live_sessions.add(sess)
+        else:
+            r = subprocess.run(["tmux", "new-window", "-d", "-t", f"{sess}:{w['index']}", "-c", cwd, *name, "-P", "-F", "#{window_id}"],
+                               capture_output=True, text=True)
+            if r.returncode != 0:  # index taken: next free one
+                r = subprocess.run(["tmux", "new-window", "-d", "-t", f"{sess}:", "-c", cwd, *name, "-P", "-F", "#{window_id}"],
+                                   capture_output=True, text=True)
+        wid = r.stdout.strip()
+        if r.returncode != 0 or not wid:
+            print(f"! {sess}:{w['index']} {w['name']}: {r.stderr.strip()}", file=sys.stderr)
+            continue
+        if keys:
+            subprocess.run(["tmux", "send-keys", "-t", wid, "-l", keys])
+            if enter:
+                subprocess.run(["tmux", "send-keys", "-t", wid, "Enter"])
+    print(f"\nRestored {len(plan)} windows.")
+
+
+def main() -> None:
+    args = sys.argv[1:]
+    cmd = args.pop(0) if args else "help"
+    flags = {a for a in args if a.startswith("-")}
+    pos = [a for a in args if not a.startswith("-")]
+    if cmd == "save":
+        print(save())
+    elif cmd == "list":
+        cmd_list()
+    elif cmd == "topics":
+        cmd_topics(load(resolve(pos[0], previous_server=False)) if pos else take())
+    elif cmd == "restore":
+        side = next((f.split("=", 1)[1] for f in flags if f.startswith("--side-agents=")), "skip")
+        if side not in ("skip", "plain"):
+            sys.exit("--side-agents must be skip or plain")
+        path = resolve(pos[0] if pos else None, previous_server=True)
+        snap = load(path)
+        if snap is None:
+            sys.exit(f"tmux-snapshot: cannot read {path}")
+        print(f"from {path}")
+        restore(snap, dry_run=bool(flags & {"-n", "--dry-run"}), yes=bool(flags & {"-y", "--yes"}),
+                run_cmds="--run-cmds" in flags, side_agents=side)
+    else:
+        print(__doc__.strip())
+        sys.exit(0 if cmd in ("help", "-h", "--help") else 2)
+
+
+if __name__ == "__main__":
+    main()
