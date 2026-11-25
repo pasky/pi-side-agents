@@ -69,7 +69,7 @@ tmux-snapshot restore -n              # after a reboot: what would be recreated
 tmux-snapshot restore                 # ... and do it (asks first; -y to skip)
 ```
 
-Snapshots go to `${XDG_STATE_HOME:-~/.local/state}/tmux-snapshot/`. There is one `server-<start time>.json` per tmux server lifetime, overwritten on each save. A new `history/<timestamp>.json` is written whenever the window layout changes, and the newest 200 are kept. By default `restore` uses the newest snapshot from an *earlier* tmux server, so opening the popup after a reboot doesn't make the pre-reboot snapshot unreachable. `restore` skips windows that are already present (same pi session, or same index and cwd), so you can run it again safely.
+Snapshots go to `${XDG_STATE_HOME:-~/.local/state}/tmux-snapshot/`. There is one `server-<start time>.json` per tmux server lifetime, overwritten on each save. A new `history/<timestamp>.json` is written whenever the window layout changes, and the newest 200 are kept. By default `restore` uses the newest snapshot from an *earlier* tmux server, so opening the popup after a reboot doesn't make the pre-reboot snapshot unreachable. `restore` skips pi windows whose session is already open. Other windows are skipped while their tmux session already has as many windows in that cwd. You can therefore run `restore` again.
 
 Restored pis come back idle. Each one rereads its session file, so nothing is lost except in-progress turns. Windows of pis started before `tmux-agent-state.ts` published `@pi_session` have no session file until you `/reload` them.
 

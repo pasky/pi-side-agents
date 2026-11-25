@@ -211,18 +211,19 @@ def collect(session: str | None) -> list[Win]:
     """Windows of a tmux session (None = all sessions), with project roots and side-agent ids resolved."""
     fmt = SEP.join([
         "#{window_index}", "#{window_name}", "#{window_active}", "#{pane_current_command}",
-        "#{pane_current_path}", "#{@agent_state}", "#{@agent_since}", "#{window_bell_flag}", "#{pane_title}",
+        "#{pane_current_path}", "#{@agent_state}", "#{@agent_since}", "#{window_bell_flag}",
         "#{window_id}", "#{@side_agent_id}", "#{@side_agent_parent}", "#{@side_agent_parent_window}",
         "#{session_name}", "#{pane_pid}", "#{@pi_session}", "#{automatic-rename}",
+        "#{pane_title}",  # last: free text, may contain SEP
     ])
     target = ["-t", session] if session is not None else ["-a"]
     wins: list[Win] = []
     for l in tmux("list-windows", *target, "-F", fmt).split("\n"):
-        r = l.split(SEP)
+        r = l.split(SEP, 16)
         if len(r) != 17:
             continue
-        (idx, name, active, cmd, path, state, since, bell, title, wid, agent_id, parent_agent, parent_win,
-         sess, pane_pid, pi_session, auto_rename) = r
+        (idx, name, active, cmd, path, state, since, bell, wid, agent_id, parent_agent, parent_win,
+         sess, pane_pid, pi_session, auto_rename, title) = r
         # tmux appends " (deleted)" when the pane's cwd was removed (e.g. a finished side-agent worktree)
         gone = path.endswith(DELETED)
         if gone:
