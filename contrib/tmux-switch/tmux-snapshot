@@ -57,6 +57,7 @@ STATE_DIR = os.path.join(os.environ.get("XDG_STATE_HOME") or os.path.join(ts.HOM
 HISTORY_DIR = os.path.join(STATE_DIR, "history")
 HISTORY_KEEP = 200
 SHELLS = {"bash", "zsh", "sh", "fish", "dash"}
+AGENT_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")  # pi-side-agents slugs
 VOLATILE = ("active", "agent_state", "agent_since")  # changes to these alone don't make a new history entry
 
 
@@ -302,7 +303,9 @@ def restore(snap: dict, *, dry_run: bool, yes: bool, run_cmds: bool, side_agents
         if w["kind"] in ("pi", "side-agent"):
             pis_per_cwd[w["path"]] = pis_per_cwd.get(w["path"], 0) + 1
     by_wid = {w["id"]: w for w in snap["windows"]}
-    by_agent = {w["side_agent"]["id"]: w for w in snap["windows"] if w.get("side_agent") and w["side_agent"]["id"]}
+    # agent ids are only unique per project
+    by_agent = {(w["project"], w["side_agent"]["id"]): w for w in snap["windows"]
+                if w.get("side_agent") and w["side_agent"]["id"]}
 
     def root_pi(w: dict) -> dict | None:
         """The window at the top of a side agent's tree: a main pi (resumes the whole tree), or a
@@ -312,13 +315,15 @@ def restore(snap: dict, *, dry_run: bool, yes: bool, run_cmds: bool, side_agents
         while cur is not None and cur["kind"] == "side-agent" and cur["id"] not in seen:
             seen.add(cur["id"])
             sa = cur.get("side_agent") or {}
-            nxt = by_wid.get(sa.get("parent_window") or "") or by_agent.get(sa.get("parent") or "")
+            nxt = by_wid.get(sa.get("parent_window") or "") or by_agent.get((cur["project"], sa.get("parent") or ""))
             if nxt is None and not sa.get("parent") and not sa.get("parent_window"):
                 # untagged agent of a main session: the project's only main pi, if any
                 mains = [x for x in snap["windows"] if x["kind"] == "pi" and x["path"] == cur["project"]]
                 nxt = mains[0] if len(mains) == 1 else None
             cur = nxt
-        return cur if cur is not None and cur["kind"] in ("pi", "shell") else None
+        if cur is None or cur["kind"] not in ("pi", "shell") or cur["project"] != w["project"]:
+            return None  # (a shell may have been cd'd elsewhere since its pi exited)
+        return cur
 
     resume_by_root: dict[str, list[str]] = {}  # main pi window id -> side agents it resumes
     plan: list[tuple[dict, str, str | None, bool]] = []  # (window, what, keys to type, press Enter)
@@ -344,7 +349,7 @@ def restore(snap: dict, *, dry_run: bool, yes: bool, run_cmds: bool, side_agents
             aid = (w.get("side_agent") or {}).get("id") or "?"
             root = root_pi(w)
             where = f"{root['session']}:{root['index']}" if root else ""
-            if side_agents == "parent" and root and aid != "?":
+            if side_agents == "parent" and root and AGENT_ID_RE.match(aid):
                 resume_by_root.setdefault(root["id"], []).append(aid)
                 skipped.append(f"{label}: side agent {aid} — resumed by the {'pi' if root['kind'] == 'pi' else 'new main pi'} in {where}")
             elif root:
@@ -370,7 +375,7 @@ def restore(snap: dict, *, dry_run: bool, yes: bool, run_cmds: bool, side_agents
     # main pis bring back their side-agent trees: pi-side-agents resumes the listed agents on startup
     for i, (w, what, keys, enter) in enumerate(plan):
         ids = resume_by_root.pop(w["id"], None)
-        env = f"PI_SIDE_AGENTS_RESUME_CRASHED={','.join(ids or [])}"
+        env = f"PI_SIDE_AGENTS_RESUME_CRASHED={shlex.quote(','.join(ids or []))}"
         if ids and keys:
             plan[i] = (w, f"{what} + resumes {', '.join(ids)}", f"{env} {keys}", enter)
         elif ids:  # the main pi of these agents had exited: a new one adopts them

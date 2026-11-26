@@ -91,6 +91,8 @@ type AgentRecord = {
 	parentWorktreePath?: string;
 	childSessionId?: string;
 	tmuxSession?: string;
+	/** Socket of the tmux server running the agent's window. */
+	tmuxSocket?: string;
 	tmuxWindowId?: string;
 	tmuxWindowIndex?: number;
 	worktreePath?: string;
@@ -150,6 +152,9 @@ type StartAgentParams = {
 		 * slot now sits on a different unmerged branch, the session itself switched
 		 * to it (e.g. `git checkout -b` mid-task) and it may be adopted. */
 		lastSessionInSlot?: boolean;
+		/** Take over exactly this crashed record (its startedAt): fail instead of starting a
+		 * duplicate when another session has resumed it meanwhile. */
+		claimCrashedStartedAt?: string;
 	};
 	/** Spawn as the child of another (already resumed) agent instead of the current
 	 * session — /agent-resume-crashed brings back whole trees from main. */
@@ -271,8 +276,8 @@ type CrashedTreeRecord = Pick<AgentRecord, "id" | "status" | "parentAgentId" | "
  * (so each nested agent can be re-attached under its resumed parent):
  * - `ids`: exactly those agents, when crashed;
  * - otherwise its own crashed children — for main, those spawned from `sessionFile`, or
- *   with `all` every crashed child of any main session plus crashed orphans — and,
- *   recursively, their crashed descendants.
+ *   with `all` every crashed child of any main session, crashed orphans and crashed
+ *   children of running agents — and, recursively, their crashed descendants.
  */
 function selectCrashedTree<T extends CrashedTreeRecord>(
 	agents: T[],
@@ -287,7 +292,10 @@ function selectCrashedTree<T extends CrashedTreeRecord>(
 		if (a.parentAgentId === self.selfId) {
 			return Boolean(self.selfId) || Boolean(opts.all) || (sessionFile !== undefined && a.parentSessionId === sessionFile);
 		}
-		return !self.selfId && Boolean(opts.all) && a.parentAgentId !== undefined && !byId.has(a.parentAgentId);
+		// `all` from main also: orphans, and crashed children of parents that are running again
+		if (self.selfId || !opts.all || a.parentAgentId === undefined) return false;
+		const parent = byId.get(a.parentAgentId);
+		return !parent || !isTerminalStatus(parent.status);
 	};
 	const out: T[] = [];
 	const picked = new Set<string>();
@@ -1848,11 +1856,30 @@ function isAgentWindowMatch(
 ): boolean {
 	if (window.id !== windowId) return false;
 	if (!agentId) return true;
-	if (window.tag) return window.tag === agentId;
+	if (window.tag && window.tag !== agentId) return false;
+	// An agent recorded before this tmux server started can't own a window in it, even a
+	// tagged one: agent ids are only unique per project, window ids per server lifetime.
 	const serverStartMs = Number(window.serverStart) * 1000;
 	const agentStartMs = agentStartedAt ? Date.parse(agentStartedAt) : Number.NaN;
 	if (!Number.isFinite(serverStartMs) || !Number.isFinite(agentStartMs)) return true;
 	return serverStartMs <= agentStartMs;
+}
+
+let cachedTmuxSocket: string | undefined;
+
+/** Socket of the tmux server this process talks to ("" when there is none). */
+function currentTmuxSocket(): string {
+	if (cachedTmuxSocket) return cachedTmuxSocket;
+	const result = run("tmux", ["display-message", "-p", "#{socket_path}"]);
+	const socket = result.ok ? result.stdout.trim() : "";
+	if (socket) cachedTmuxSocket = socket;
+	return socket;
+}
+
+/** The agent's window lives on a tmux server this process can't see (another socket):
+ * its liveness is unknown here, so it must not be declared crashed. */
+function onOtherTmuxServer(record: { tmuxSocket?: string }): boolean {
+	return Boolean(record.tmuxSocket) && currentTmuxSocket() !== record.tmuxSocket;
 }
 
 function tmuxPipePaneToFile(windowId: string, logPath: string): void {
@@ -1947,7 +1974,7 @@ async function refreshOneAgentRuntime(stateRoot: string, record: AgentRecord): P
 		}
 	}
 
-	if (!record.tmuxWindowId) {
+	if (!record.tmuxWindowId || onOtherTmuxServer(record)) {
 		return { removeFromRegistry: false };
 	}
 
@@ -2549,6 +2576,8 @@ async function resumeParamsFor(
 	return { sessionPath: candidate.path, sessionCwd: candidate.sessionCwd, agentIdHint, branch, lastSessionInSlot };
 }
 
+class CrashClaimLostError extends Error {}
+
 /**
  * Resume crashed agents (from selectCrashedTree: parents first) in their own worktrees and
  * branches, each nested one under its resumed parent. Returns one report line per agent.
@@ -2559,7 +2588,8 @@ async function resumeCrashedAgents(pi: ExtensionAPI, ctx: ExtensionContext, reco
 	const self = getSelfIdentity();
 	const candidates = await listResumableSessions(stateRoot, repoRoot);
 	const newIds = new Map<string, string>(); // crashed id -> id it was resumed as
-	// resumed id -> session it was resumed from (the child links its session only once it runs)
+	// resumed in place (--session) -> its session file; a forked one gets a new file that is
+	// known only once the child has linked it in the registry
 	const resumedSessions = new Map<string, string>();
 	const lines: string[] = [];
 	for (const record of records) {
@@ -2567,38 +2597,64 @@ async function resumeCrashedAgents(pi: ExtensionAPI, ctx: ExtensionContext, reco
 			let asChildOf: ParentOverride | undefined;
 			if (record.parentAgentId && record.parentAgentId !== self.selfId) {
 				const parentId = newIds.get(record.parentAgentId) ?? record.parentAgentId;
-				const parent = (await loadRegistry(stateRoot)).agents[parentId];
+				let parent = (await loadRegistry(stateRoot)).agents[parentId];
+				for (let i = 0; parent && (parent.status === "allocating_worktree" || parent.status === "spawning_tmux") && i < 60; i++) {
+					await sleep(500); // being resumed by another session right now
+					parent = (await loadRegistry(stateRoot)).agents[parentId];
+				}
 				if (parent && (isTerminalStatus(parent.status) || !parent.worktreePath)) {
 					lines.push(`${record.id}: skipped — its parent ${parentId} is not running (resume the parent first)`);
 					continue;
 				}
 				// parent gone from the registry (finished): adopted by this session instead
 				if (parent?.worktreePath) {
+					let parentSession = parent.childSessionId ?? resumedSessions.get(parent.id);
+					for (let i = 0; !parentSession && newIds.has(record.parentAgentId) && i < 30; i++) {
+						await sleep(500); // a forked parent links its new session file once it runs
+						parentSession = (await loadRegistry(stateRoot)).agents[parentId]?.childSessionId;
+					}
 					asChildOf = {
 						agentId: parent.id,
 						depth: parent.depth ?? 1,
-						sessionPath: parent.childSessionId ?? resumedSessions.get(parent.id),
+						sessionPath: parentSession,
 						checkout: parent.worktreePath,
 						windowId: parent.tmuxWindowId,
 					};
 				}
 			}
 
-			const candidate = candidates.find((c) => c.agentId === record.id); // newest first
-			let resume: StartAgentParams["resume"];
-			if (candidate) {
-				resume = await resumeParamsFor(stateRoot, candidates, candidate);
-			} else if (record.childSessionId && (await fileExists(record.childSessionId))) {
+			// The session the agent last ran (its child links it in the registry), else the newest
+			// session file linked to its id.
+			const recorded =
+				record.childSessionId && (await fileExists(record.childSessionId)) ? record.childSessionId : undefined;
+			let resume: NonNullable<StartAgentParams["resume"]>;
+			if (recorded) {
+				const linkedId = await readSessionAgentIdAuthoritative(recorded);
+				if (linkedId && linkedId !== record.id) {
+					lines.push(`${record.id}: skipped — its recorded session ${recorded} belongs to agent ${linkedId}`);
+					continue;
+				}
+				const sessionCwd =
+					candidates.find((c) => resolve(c.path) === resolve(recorded))?.sessionCwd ??
+					(await scanSessionFile(recorded)).sessionCwd ??
+					record.worktreePath;
 				resume = {
-					sessionPath: record.childSessionId,
-					sessionCwd: record.worktreePath,
+					sessionPath: recorded,
+					sessionCwd,
 					agentIdHint: record.id,
 					branch: `side-agent/${record.id}`,
+					lastSessionInSlot: true,
 				};
 			} else {
-				lines.push(`${record.id}: skipped — no session file found`);
-				continue;
+				const candidate = candidates.find((c) => c.agentId === record.id); // newest first
+				if (!candidate) {
+					lines.push(`${record.id}: skipped — no session file found`);
+					continue;
+				}
+				resume = { ...(await resumeParamsFor(stateRoot, candidates, candidate)), branch: `side-agent/${record.id}` };
 			}
+			resume.agentIdHint = record.id;
+			resume.claimCrashedStartedAt = record.startedAt;
 
 			const started = await startAgent(pi, ctx, {
 				task: record.task.startsWith("resume: ") ? record.task : `resume: ${record.task}`,
@@ -2607,13 +2663,19 @@ async function resumeCrashedAgents(pi: ExtensionAPI, ctx: ExtensionContext, reco
 				asChildOf,
 			});
 			newIds.set(record.id, started.id);
-			resumedSessions.set(started.id, resume.sessionPath);
+			if (resume.sessionCwd && resolve(resume.sessionCwd) === resolve(started.worktreePath)) {
+				resumedSessions.set(started.id, resume.sessionPath);
+			}
 			const renamed = started.id !== record.id ? ` as ${started.id}` : "";
 			const under = asChildOf ? ` under ${asChildOf.agentId}` : "";
 			const warn = started.warnings.length > 0 ? ` — ${started.warnings.join(" ")}` : "";
 			lines.push(`${record.id}${renamed}${under}: window #${started.tmuxWindowIndex}, ${started.branch}${warn}`);
 		} catch (err) {
-			lines.push(`${record.id}: failed — ${stringifyError(err)}`);
+			lines.push(
+				err instanceof CrashClaimLostError
+					? `${record.id}: skipped — already resumed by another session`
+					: `${record.id}: failed — ${stringifyError(err)}`,
+			);
 		}
 	}
 	return lines;
@@ -2788,9 +2850,16 @@ async function startAgent(pi: ExtensionAPI, ctx: ExtensionContext, params: Start
 
 		let superseded: AgentRecord | undefined;
 		await mutateRegistry(stateRoot, async (registry) => {
+			const claim = params.resume?.claimCrashedStartedAt;
+			if (claim !== undefined) {
+				const current = registry.agents[slug];
+				if (!current || current.status !== "crashed" || current.startedAt !== claim) {
+					throw new CrashClaimLostError(`${slug} is no longer the crashed agent (resumed elsewhere meanwhile?)`);
+				}
+			}
 			// Resuming a failed/crashed agent's session: its record describes a dead
 			// process; the resume takes over its id (and below, its worktree lock).
-			const stale = reattachId ? registry.agents[reattachId] : undefined;
+			const stale = reattachId ? registry.agents[reattachId] : claim !== undefined ? registry.agents[slug] : undefined;
 			if (stale && (stale.status === "failed" || stale.status === "crashed")) {
 				superseded = stale;
 				delete registry.agents[stale.id];
@@ -3027,6 +3096,7 @@ async function startAgent(pi: ExtensionAPI, ctx: ExtensionContext, params: Start
 			const record = registry.agents[agentId];
 			if (!record) return;
 			record.tmuxSession = tmuxSession;
+			record.tmuxSocket = currentTmuxSocket() || undefined;
 			record.tmuxWindowId = windowId;
 			record.tmuxWindowIndex = windowIndex;
 			record.worktreePath = worktree.worktreePath;
@@ -3157,6 +3227,9 @@ async function sendToAgent(
 	}
 	if (!record.tmuxWindowId) {
 		return { ok: false, message: `Agent ${normalizedId} has no tmux window id recorded` };
+	}
+	if (onOtherTmuxServer(record)) {
+		return { ok: false, message: `Agent ${normalizedId} runs on another tmux server (${record.tmuxSocket})` };
 	}
 	if (!tmuxWindowExists(record.tmuxWindowId, record.id, record.startedAt)) {
 		return { ok: false, message: `Agent ${normalizedId} tmux window is not active` };

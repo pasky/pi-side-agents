@@ -16,8 +16,10 @@ const agentStart = "2026-11-18T15:59:41.491Z";
 const before = String(Date.parse(agentStart) / 1000 - 3600); // server started an hour before the agent
 const after = String(Date.parse(agentStart) / 1000 + 86400); // server (re)started a day later
 
-test("window liveness: the tag decides; untagged windows only from a server not younger than the agent", () => {
-	assert.equal(isAgentWindowMatch({ id: "@28", serverStart: after, tag: "a1" }, "@28", "a1", agentStart), true);
+test("window liveness: a matching (or missing) tag, on a server not younger than the agent", () => {
+	assert.equal(isAgentWindowMatch({ id: "@28", serverStart: before, tag: "a1" }, "@28", "a1", agentStart), true);
+	// same id and tag after a reboot: another project's agent with the same slug, not this one
+	assert.equal(isAgentWindowMatch({ id: "@28", serverStart: after, tag: "a1" }, "@28", "a1", agentStart), false);
 	assert.equal(isAgentWindowMatch({ id: "@28", serverStart: before, tag: "other" }, "@28", "a1", agentStart), false);
 	// untagged (older version): same server lifetime is fine, a newer server is a reused id
 	assert.equal(isAgentWindowMatch({ id: "@28", serverStart: before, tag: "" }, "@28", "a1", agentStart), true);
@@ -39,6 +41,7 @@ const agents = [
 	rec("b", "crashed", undefined, S2),
 	rec("c", "running", undefined, S1),
 	rec("orphan", "crashed", "gone", "/s/gone.jsonl"),
+	rec("live-kid-crashed", "crashed", "a-live-kid", "/s/a-live-kid.jsonl"),
 ];
 const ids = (list) => list.map((r) => r.id);
 
@@ -48,8 +51,8 @@ test("crashed tree of a main session: own crashed children and their crashed des
 	assert.deepEqual(ids(selectCrashedTree(agents, MAIN, "/s/other.jsonl")), []);
 });
 
-test("crashed tree with `all`: every main session's crashed children plus crashed orphans", () => {
-	assert.deepEqual(ids(selectCrashedTree(agents, MAIN, S1, { all: true })), ["a", "b", "orphan", "a-kid", "a-grandkid"]);
+test("crashed tree with `all`: every main session's crashed children, crashed orphans, crashed children of running agents", () => {
+	assert.deepEqual(ids(selectCrashedTree(agents, MAIN, S1, { all: true })), ["a", "b", "orphan", "live-kid-crashed", "a-kid", "a-grandkid"]);
 });
 
 test("crashed tree of a side agent: its own crashed children, whatever session file", () => {
