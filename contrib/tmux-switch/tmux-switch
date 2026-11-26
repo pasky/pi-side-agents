@@ -18,6 +18,7 @@ Agent state comes from window options @agent_state / @agent_since, which are
 set by the tmux-agent-state.ts pi extension (shipped alongside this script).
 """
 
+import datetime
 import json
 import os
 import re
@@ -118,8 +119,12 @@ def state_glyph(state: str, since: str) -> str:
     return f"{label} {a:>3}" if label else "·" + " " * 12
 
 
-def load_registry(root: str) -> dict[str, tuple[str, str]]:
-    """pi-side-agents registry of a project: tmux window id -> (agent id, parent agent id)."""
+def load_registry(root: str, server_start: str = "") -> dict[str, tuple[str, str]]:
+    """pi-side-agents registry of a project: tmux window id -> (agent id, parent agent id).
+
+    Only agents that may still own their window: not finished, and not older than the tmux
+    server (window ids restart from @0 with a new server, e.g. after a reboot).
+    """
     try:
         with open(os.path.join(root, ".pi", "side-agents", "registry.json")) as f:
             agents = json.load(f).get("agents", {})
@@ -127,9 +132,20 @@ def load_registry(root: str) -> dict[str, tuple[str, str]]:
         return {}
     out = {}
     for rec in agents.values() if isinstance(agents, dict) else ():
-        if isinstance(rec, dict) and rec.get("tmuxWindowId") and rec.get("id"):
-            out[rec["tmuxWindowId"]] = (str(rec["id"]), str(rec.get("parentAgentId") or ""))
+        if not (isinstance(rec, dict) and rec.get("tmuxWindowId") and rec.get("id")):
+            continue
+        if rec.get("status") in ("done", "failed", "crashed") or older_than_server(rec.get("startedAt"), server_start):
+            continue
+        out[rec["tmuxWindowId"]] = (str(rec["id"]), str(rec.get("parentAgentId") or ""))
     return out
+
+
+def older_than_server(started_at: object, server_start: str) -> bool:
+    try:
+        started = datetime.datetime.fromisoformat(str(started_at).replace("Z", "+00:00")).timestamp()
+        return started < int(server_start)
+    except ValueError:
+        return False
 
 
 @dataclass
@@ -234,7 +250,8 @@ def collect(session: str | None) -> list[Win]:
     paths = sorted({w.path for w in wins})
     with ThreadPoolExecutor(max_workers=16) as ex:
         roots = dict(zip(paths, ex.map(project_root, paths)))
-    registries = {root: load_registry(root) for root in set(roots.values())}
+    server_start = tmux("display-message", "-p", "#{start_time}").strip()
+    registries = {root: load_registry(root, server_start) for root in set(roots.values())}
     for w in wins:
         w.root = roots[w.path]
         if not w.agent_id:  # window not tagged by pi-side-agents (older version): fall back to its registry

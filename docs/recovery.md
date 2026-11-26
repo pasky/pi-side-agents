@@ -98,6 +98,7 @@ agent-send { "id": "<id>", "prompt": "!/quit" }
 
 - collect backlog/error
 - usually just `/agent-resume` it: failed/crashed agents' sessions are listed there, and resuming one replaces its stale registry record and releases its worktree lock
+- after a reboot, `/agent-resume-crashed` in the main session resumes all of its crashed agents at once, nested ones under their resumed parents. `/agent-resume-crashed all` takes every crashed agent of the project, e.g. when their main session is gone. A pi started with `PI_SIDE_AGENTS_RESUME_CRASHED=<id,...>` resumes those agents on startup; `contrib/tmux-switch/tmux-snapshot restore` uses that. A main session that has crashed agents mentions them on startup
 - or spawn a replacement agent (`/agent ...` or `agent-start`) and clean up the old record (see section 5)
 
 ---

@@ -21,6 +21,7 @@ The most advanced users of AI coding agents have worked like this for a while, b
 - Shows active-agent summary with tmux window numbers in the statusline, color-coded by status — a quick-travel map for hopping across side agents one by one (nested agents also see their parent and siblings there).
 - New command `/agents` to inspect current agents and clean up stale state.
 - New command `/agent-resume` to pick a previously `/quit` side-agent session and reopen it (conversation + branch) in a worktree/tmux window.
+- New command `/agent-resume-crashed [all]` to bring back, after a reboot, every crashed side agent of this session in one go. Nested agents are resumed under their resumed parents.
 - New skill `agent-setup` to scaffold project-specific lifecycle scripts (flexible worktree initialization and merge process).
 - Exposes orchestration _tools_ for parent agents: `agent-start`, `agent-check`, `agent-wait-any`, `agent-send`
 - Side agents can delegate further: a side agent may spawn its own side agents (one extra level). They branch off the parent agent's branch, merge back into it, and report to the parent agent only — the main session's notices and statusline stay limited to its direct children.

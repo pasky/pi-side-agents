@@ -58,7 +58,7 @@ Every time the popup opens, `tmux-switch` runs `tmux-snapshot save` in the backg
 | kind | recorded | restored as |
 |---|---|---|
 | `pi` | session file (`@pi_session`, set by `tmux-agent-state.ts`) and summary | `pi --session <file>`. Without a recorded file: `pi --continue` if it was the only pi in that cwd, else `pi --resume` typed but not run |
-| `side-agent` | agent id, parent, session file | skipped. Run `/agent-resume` in the parent pi so the agent is tracked again. `--side-agents=plain` starts an untracked `pi --session` in the worktree instead |
+| `side-agent` | agent id, parent, session file | not opened by restore itself. The main pi at the top of its tree is started with `PI_SIDE_AGENTS_RESUME_CRASHED=<ids>`, and pi-side-agents resumes the whole tree on startup: own windows, worktrees and branches, nested agents under their resumed parents. If that main pi had already exited (its window is a shell), a new main pi in that window adopts the tree. `--side-agents=skip` leaves it to a manual `/agent-resume-crashed`. `--side-agents=plain` starts an untracked `pi --session` in the worktree |
 | `cmd` | foreground command line (from `/proc`) | typed into the shell. Run only with `--run-cmds` |
 | `shell` | cwd | a shell in that cwd |
 
@@ -73,6 +73,6 @@ Snapshots go to `${XDG_STATE_HOME:-~/.local/state}/tmux-snapshot/`. There is one
 
 Restored pis come back idle. Each one rereads its session file, so nothing is lost except in-progress turns. Windows of pis started before `tmux-agent-state.ts` published `@pi_session` have no session file until you `/reload` them.
 
-Caveat: a restored parent pi marks its side agents `crashed` once it sees their windows are gone. That is accurate after a reboot, and `/agent-resume` takes over crashed records. For the same reason, never test `restore` against a scratch tmux server while the real agents are running: the restored parents check the scratch server, don't find the live agents' windows there, and mark the live agents `crashed`.
+Caveat: a restored main pi marks the side agents whose windows are gone as `crashed`. Since tmux window ids restart from @0 with a new tmux server, it recognizes agent windows by their `@side_agent_id` tag, not by the window id alone. For the same reason, never test `restore` against a scratch tmux server while the real agents are running: the restored parents check the scratch server, don't find the live agents' windows there, and mark the live agents `crashed`.
 
 The `cmd` detection reads `/proc`, so it works on Linux only.

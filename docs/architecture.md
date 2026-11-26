@@ -22,6 +22,7 @@ Run multiple Pi coding tasks in parallel without blocking the main session:
 - `/agent [-model <provider/id-or-pattern>] [-mode <name>] <task>` — spawn a child agent.
 - `/agents` — list tracked agents, show orphan worktree locks, offer interactive cleanup.
 - `/agent-resume` — pick a previously `/quit` child session and reopen it (conversation + branch) in a worktree/tmux window.
+- `/agent-resume-crashed [all]` — resume all crashed agents of this session (`all`: of the project), parents first, each nested one under its resumed parent (`startAgent` with a parent override). Agent liveness checks the window's `@side_agent_id` tag, not just the window id, since tmux window ids restart from @0 with a new tmux server.
 
 ### Tools (for orchestration)
 

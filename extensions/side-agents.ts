@@ -29,6 +29,9 @@ const ENV_NOCLOSE = "PI_SIDE_AGENT_NOCLOSE";
  * it is still working, its session_start would relink the agent's session).
  * The first pi process loading this extension with an agent id claims it. */
 const ENV_OWNER_PID = "PI_SIDE_AGENT_OWNER_PID";
+/** Comma-separated agent ids to resume on startup if crashed (set by contrib/tmux-switch/tmux-snapshot
+ * when it restores this pi after a reboot); consumed once and removed from the environment. */
+const ENV_RESUME_CRASHED = "PI_SIDE_AGENTS_RESUME_CRASHED";
 /** Deepest agent that may exist; agents at this depth cannot spawn further. */
 const MAX_AGENT_DEPTH = 3;
 
@@ -148,6 +151,20 @@ type StartAgentParams = {
 		 * to it (e.g. `git checkout -b` mid-task) and it may be adopted. */
 		lastSessionInSlot?: boolean;
 	};
+	/** Spawn as the child of another (already resumed) agent instead of the current
+	 * session — /agent-resume-crashed brings back whole trees from main. */
+	asChildOf?: ParentOverride;
+};
+
+type ParentOverride = {
+	agentId: string;
+	depth: number;
+	/** The parent agent's session file. */
+	sessionPath?: string;
+	/** The parent agent's worktree (its checkout is the nested child's merge target). */
+	checkout: string;
+	/** The parent agent's tmux window, for the @side_agent_parent_window tag. */
+	windowId?: string;
 };
 
 type StartAgentResult = {
@@ -245,6 +262,56 @@ function isOwnedBySelf(record: { parentAgentId?: string }, self: SelfIdentity, l
 
 function isOrphanRecord(record: { parentAgentId?: string }, self: SelfIdentity, liveIds: ReadonlySet<string>): boolean {
 	return !self.selfId && record.parentAgentId !== undefined && !liveIds.has(record.parentAgentId);
+}
+
+type CrashedTreeRecord = Pick<AgentRecord, "id" | "status" | "parentAgentId" | "parentSessionId">;
+
+/**
+ * Crashed agents to bring back from the current session, parents before children
+ * (so each nested agent can be re-attached under its resumed parent):
+ * - `ids`: exactly those agents, when crashed;
+ * - otherwise its own crashed children — for main, those spawned from `sessionFile`, or
+ *   with `all` every crashed child of any main session plus crashed orphans — and,
+ *   recursively, their crashed descendants.
+ */
+function selectCrashedTree<T extends CrashedTreeRecord>(
+	agents: T[],
+	self: SelfIdentity,
+	sessionFile: string | undefined,
+	opts: { all?: boolean; ids?: string[] } = {},
+): T[] {
+	const crashed = agents.filter((a) => a.status === "crashed");
+	const byId = new Map(agents.map((a) => [a.id, a]));
+	const isRoot = (a: T): boolean => {
+		if (opts.ids) return opts.ids.includes(a.id);
+		if (a.parentAgentId === self.selfId) {
+			return Boolean(self.selfId) || Boolean(opts.all) || (sessionFile !== undefined && a.parentSessionId === sessionFile);
+		}
+		return !self.selfId && Boolean(opts.all) && a.parentAgentId !== undefined && !byId.has(a.parentAgentId);
+	};
+	const out: T[] = [];
+	const picked = new Set<string>();
+	let frontier = crashed.filter(isRoot);
+	while (frontier.length > 0) {
+		for (const a of frontier) {
+			picked.add(a.id);
+			out.push(a);
+		}
+		frontier = opts.ids
+			? []
+			: crashed.filter((a) => !picked.has(a.id) && a.parentAgentId !== undefined && picked.has(a.parentAgentId));
+	}
+	if (opts.ids) {
+		// explicit ids: still parents first
+		const depthOf = (a: T, seen = new Set<string>()): number => {
+			const p = a.parentAgentId ? byId.get(a.parentAgentId) : undefined;
+			if (!p || seen.has(p.id)) return 0;
+			seen.add(p.id);
+			return 1 + depthOf(p, seen);
+		};
+		out.sort((a, b) => depthOf(a) - depthOf(b));
+	}
+	return out;
 }
 
 /**
@@ -1136,7 +1203,8 @@ async function scanOrphanWorktreeLocks(repoRoot: string, registry: RegistryFile)
 		if (isPidAlive(lockPid)) {
 			blockers.push(`pid ${lockPid} is still alive`);
 		}
-		if (lockTmuxWindowId && tmuxWindowExists(lockTmuxWindowId)) {
+		const lockStartedAt = typeof raw.startedAt === "string" ? raw.startedAt : undefined;
+		if (lockTmuxWindowId && tmuxWindowExists(lockTmuxWindowId, lockAgentId, lockStartedAt)) {
 			blockers.push(`tmux window ${lockTmuxWindowId} is active`);
 		}
 
@@ -1736,11 +1804,18 @@ function createTmuxWindow(tmuxSession: string, name: string): { windowId: string
  * external tools like contrib/tmux-switch can show nested agents as a tree.
  * Best effort: failures are ignored.
  */
-function tmuxTagAgentWindow(windowId: string, agentId: string, parentAgentId: string | undefined, depth: number): void {
+function tmuxTagAgentWindow(
+	windowId: string,
+	agentId: string,
+	parentAgentId: string | undefined,
+	depth: number,
+	parentWindowOverride?: string,
+): void {
 	// The spawning session's own window (main session or parent agent).
 	const pane = process.env.TMUX_PANE;
-	const parentWindow = pane ? run("tmux", ["display-message", "-p", "-t", pane, "#{window_id}"]) : undefined;
-	const parentWindowId = parentWindow?.ok ? parentWindow.stdout.trim() : "";
+	const parentWindow =
+		parentWindowOverride === undefined && pane ? run("tmux", ["display-message", "-p", "-t", pane, "#{window_id}"]) : undefined;
+	const parentWindowId = parentWindowOverride ?? (parentWindow?.ok ? parentWindow.stdout.trim() : "");
 	run("tmux", [
 		"set-option", "-w", "-t", windowId, "@side_agent_parent_window", parentWindowId, ";",
 		"set-option", "-w", "-t", windowId, "@side_agent_id", agentId, ";",
@@ -1749,9 +1824,35 @@ function tmuxTagAgentWindow(windowId: string, agentId: string, parentAgentId: st
 	]);
 }
 
-function tmuxWindowExists(windowId: string): boolean {
-	const result = run("tmux", ["display-message", "-p", "-t", windowId, "#{window_id}"]);
-	return result.ok && result.stdout.trim() === windowId;
+/**
+ * Whether tmux window `windowId` exists and is (still) the window of agent `agentId`.
+ *
+ * tmux window ids are unique only within one server lifetime: they restart from @0
+ * when the server restarts (e.g. after a reboot), so a bare id match can hit an
+ * unrelated window. Agent windows are tagged with @side_agent_id; an untagged window
+ * (spawned by an older version) only counts when the tmux server is not younger
+ * than the agent. Without `agentId`, only existence is checked.
+ */
+function tmuxWindowExists(windowId: string, agentId?: string, agentStartedAt?: string): boolean {
+	const result = run("tmux", ["display-message", "-p", "-t", windowId, "#{window_id}|#{start_time}|#{@side_agent_id}"]);
+	if (!result.ok) return false;
+	const [id, serverStart, ...tag] = result.stdout.replace(/\r?\n$/, "").split("|");
+	return isAgentWindowMatch({ id, serverStart, tag: tag.join("|") }, windowId, agentId, agentStartedAt);
+}
+
+function isAgentWindowMatch(
+	window: { id?: string; serverStart?: string; tag?: string },
+	windowId: string,
+	agentId?: string,
+	agentStartedAt?: string,
+): boolean {
+	if (window.id !== windowId) return false;
+	if (!agentId) return true;
+	if (window.tag) return window.tag === agentId;
+	const serverStartMs = Number(window.serverStart) * 1000;
+	const agentStartMs = agentStartedAt ? Date.parse(agentStartedAt) : Number.NaN;
+	if (!Number.isFinite(serverStartMs) || !Number.isFinite(agentStartMs)) return true;
+	return serverStartMs <= agentStartMs;
 }
 
 function tmuxPipePaneToFile(windowId: string, logPath: string): void {
@@ -1850,7 +1951,7 @@ async function refreshOneAgentRuntime(stateRoot: string, record: AgentRecord): P
 		return { removeFromRegistry: false };
 	}
 
-	const live = tmuxWindowExists(record.tmuxWindowId);
+	const live = tmuxWindowExists(record.tmuxWindowId, record.id, record.startedAt);
 	if (live) {
 		if (record.status === "allocating_worktree" || record.status === "spawning_tmux") {
 			await setRecordStatus(stateRoot, record, "running");
@@ -1902,7 +2003,7 @@ async function refreshAllAgents(stateRoot: string): Promise<RegistryFile> {
 async function getBacklogTail(record: AgentRecord, lines = 10): Promise<string[]> {
 	// Prefer the visible tmux pane — it shows what's actually on screen
 	// and avoids noise from TUI footer redraws that pollute the backlog file.
-	if (record.tmuxWindowId && tmuxWindowExists(record.tmuxWindowId)) {
+	if (record.tmuxWindowId && tmuxWindowExists(record.tmuxWindowId, record.id, record.startedAt)) {
 		const visible = tmuxCaptureVisible(record.tmuxWindowId);
 		const result = sanitizeBacklogLines(collectRecentBacklogLines(visible, lines));
 		if (result.length > 0) return result;
@@ -2408,6 +2509,116 @@ async function listResumableSessions(stateRoot: string, repoRoot: string): Promi
 	return out;
 }
 
+/** startAgent resume params for a candidate session (shared by /agent-resume and /agent-resume-crashed). */
+async function resumeParamsFor(
+	stateRoot: string,
+	candidates: ResumableSession[],
+	candidate: ResumableSession,
+): Promise<NonNullable<StartAgentParams["resume"]>> {
+	// The sliced listing scan may have seen a stale link entry (a corrected
+	// link can sit in the omitted middle of a large file); re-read the chosen
+	// session in full and act on the authoritative id.
+	let agentIdHint = candidate.agentId;
+	let branch = candidate.branch;
+	const authoritativeId = await readSessionAgentIdAuthoritative(candidate.path);
+	if (authoritativeId && authoritativeId !== candidate.agentId) {
+		agentIdHint = authoritativeId;
+		// Reattach only if the true id is not owned by an active agent nor by
+		// a newer candidate session (allocateWorktree's lock checks remain the
+		// final backstop).
+		const registry = await loadRegistry(stateRoot);
+		const record = registry.agents[authoritativeId];
+		const ownedByNewerCandidate = candidates.some(
+			(c) => c.path !== candidate.path && c.agentId === authoritativeId && c.modified > candidate.modified,
+		);
+		branch =
+			(record && !isTerminalStatus(record.status)) || ownedByNewerCandidate ? undefined : `side-agent/${authoritativeId}`;
+	}
+
+	const slotCwd = candidate.sessionCwd ? resolve(candidate.sessionCwd) : undefined;
+	const lastSessionInSlot =
+		slotCwd !== undefined &&
+		!candidates.some(
+			(c) =>
+				c.path !== candidate.path &&
+				c.sessionCwd !== undefined &&
+				resolve(c.sessionCwd) === slotCwd &&
+				c.modified > candidate.modified,
+		);
+
+	return { sessionPath: candidate.path, sessionCwd: candidate.sessionCwd, agentIdHint, branch, lastSessionInSlot };
+}
+
+/**
+ * Resume crashed agents (from selectCrashedTree: parents first) in their own worktrees and
+ * branches, each nested one under its resumed parent. Returns one report line per agent.
+ */
+async function resumeCrashedAgents(pi: ExtensionAPI, ctx: ExtensionContext, records: AgentRecord[]): Promise<string[]> {
+	const stateRoot = getStateRoot(ctx);
+	const repoRoot = resolveGitRoot(stateRoot);
+	const self = getSelfIdentity();
+	const candidates = await listResumableSessions(stateRoot, repoRoot);
+	const newIds = new Map<string, string>(); // crashed id -> id it was resumed as
+	// resumed id -> session it was resumed from (the child links its session only once it runs)
+	const resumedSessions = new Map<string, string>();
+	const lines: string[] = [];
+	for (const record of records) {
+		try {
+			let asChildOf: ParentOverride | undefined;
+			if (record.parentAgentId && record.parentAgentId !== self.selfId) {
+				const parentId = newIds.get(record.parentAgentId) ?? record.parentAgentId;
+				const parent = (await loadRegistry(stateRoot)).agents[parentId];
+				if (parent && (isTerminalStatus(parent.status) || !parent.worktreePath)) {
+					lines.push(`${record.id}: skipped — its parent ${parentId} is not running (resume the parent first)`);
+					continue;
+				}
+				// parent gone from the registry (finished): adopted by this session instead
+				if (parent?.worktreePath) {
+					asChildOf = {
+						agentId: parent.id,
+						depth: parent.depth ?? 1,
+						sessionPath: parent.childSessionId ?? resumedSessions.get(parent.id),
+						checkout: parent.worktreePath,
+						windowId: parent.tmuxWindowId,
+					};
+				}
+			}
+
+			const candidate = candidates.find((c) => c.agentId === record.id); // newest first
+			let resume: StartAgentParams["resume"];
+			if (candidate) {
+				resume = await resumeParamsFor(stateRoot, candidates, candidate);
+			} else if (record.childSessionId && (await fileExists(record.childSessionId))) {
+				resume = {
+					sessionPath: record.childSessionId,
+					sessionCwd: record.worktreePath,
+					agentIdHint: record.id,
+					branch: `side-agent/${record.id}`,
+				};
+			} else {
+				lines.push(`${record.id}: skipped — no session file found`);
+				continue;
+			}
+
+			const started = await startAgent(pi, ctx, {
+				task: record.task.startsWith("resume: ") ? record.task : `resume: ${record.task}`,
+				includeSummary: false,
+				resume,
+				asChildOf,
+			});
+			newIds.set(record.id, started.id);
+			resumedSessions.set(started.id, resume.sessionPath);
+			const renamed = started.id !== record.id ? ` as ${started.id}` : "";
+			const under = asChildOf ? ` under ${asChildOf.agentId}` : "";
+			const warn = started.warnings.length > 0 ? ` — ${started.warnings.join(" ")}` : "";
+			lines.push(`${record.id}${renamed}${under}: window #${started.tmuxWindowIndex}, ${started.branch}${warn}`);
+		} catch (err) {
+			lines.push(`${record.id}: failed — ${stringifyError(err)}`);
+		}
+	}
+	return lines;
+}
+
 /** Parse the creation timestamp from pi's session filename (best effort). */
 function sessionCreatedFromFilename(sessionPath: string): Date | undefined {
 	const match = basename(sessionPath).match(/^(\d{4}-\d{2}-\d{2})T(\d{2})-(\d{2})-(\d{2})-(\d{3})Z/);
@@ -2521,7 +2732,8 @@ function normalizeAgentId(raw: string): string {
 async function startAgent(pi: ExtensionAPI, ctx: ExtensionContext, params: StartAgentParams): Promise<StartAgentResult> {
 	ensureTmuxReady();
 
-	const self = getSelfIdentity();
+	const parent = params.asChildOf;
+	const self: SelfIdentity = parent ? { selfId: parent.agentId, depth: parent.depth } : getSelfIdentity();
 	const depth = self.depth + 1;
 	if (depth > MAX_AGENT_DEPTH) {
 		throw new Error(
@@ -2535,7 +2747,7 @@ async function startAgent(pi: ExtensionAPI, ctx: ExtensionContext, params: Start
 	const repoRoot = resolveGitRoot(stateRoot);
 	// ...but a nested agent bases the new branch on ITS checkout, and that is
 	// where the child's finish script will fast-forward into.
-	const parentCheckout = self.selfId ? resolveGitRoot(ctx.cwd) : repoRoot;
+	const parentCheckout = parent ? parent.checkout : self.selfId ? resolveGitRoot(ctx.cwd) : repoRoot;
 	// Only a nested agent gets an explicit merge-target branch; main's children
 	// keep integrating into the branch configured at agent-setup time, whatever
 	// main happens to have checked out right now.
@@ -2543,7 +2755,7 @@ async function startAgent(pi: ExtensionAPI, ctx: ExtensionContext, params: Start
 	if (self.selfId && !parentBranch) {
 		throw new Error(`Cannot spawn a nested agent: ${parentCheckout} is not on a branch (detached HEAD)`);
 	}
-	const parentSessionId = ctx.sessionManager.getSessionFile();
+	const parentSessionId = parent ? parent.sessionPath : ctx.sessionManager.getSessionFile();
 	const now = nowIso();
 
 	let agentId = "";
@@ -2768,7 +2980,7 @@ async function startAgent(pi: ExtensionAPI, ctx: ExtensionContext, params: Start
 		const tmuxSession = getCurrentTmuxSession();
 		const { windowId, windowIndex } = createTmuxWindow(tmuxSession, `agent-${agentId}`);
 		spawnedWindowId = windowId;
-		tmuxTagAgentWindow(windowId, agentId, self.selfId, depth);
+		tmuxTagAgentWindow(windowId, agentId, self.selfId, depth, parent?.windowId);
 
 		await updateWorktreeLock(worktree.worktreePath, {
 			tmuxWindowId: windowId,
@@ -2946,7 +3158,7 @@ async function sendToAgent(
 	if (!record.tmuxWindowId) {
 		return { ok: false, message: `Agent ${normalizedId} has no tmux window id recorded` };
 	}
-	if (!tmuxWindowExists(record.tmuxWindowId)) {
+	if (!tmuxWindowExists(record.tmuxWindowId, record.id, record.startedAt)) {
 		return { ok: false, message: `Agent ${normalizedId} tmux window is not active` };
 	}
 
@@ -3904,51 +4116,12 @@ export default function sideAgentsExtension(pi: ExtensionAPI) {
 
 			const taskPreview = candidate.name || candidate.firstMessage || "(resumed session)";
 
-			// The sliced listing scan may have seen a stale link entry (a corrected
-			// link can sit in the omitted middle of a large file); re-read the chosen
-			// session in full and act on the authoritative id.
-			let agentIdHint = candidate.agentId;
-			let branch = candidate.branch;
-			const authoritativeId = await readSessionAgentIdAuthoritative(candidate.path);
-			if (authoritativeId && authoritativeId !== candidate.agentId) {
-				agentIdHint = authoritativeId;
-				// Reattach only if the true id is not owned by an active agent nor by
-				// a newer candidate session (allocateWorktree's lock checks remain the
-				// final backstop).
-				const registry = await loadRegistry(stateRoot);
-				const record = registry.agents[authoritativeId];
-				const ownedByNewerCandidate = candidates.some(
-					(c) => c.path !== candidate.path && c.agentId === authoritativeId && c.modified > candidate.modified,
-				);
-				branch =
-					(record && !isTerminalStatus(record.status)) || ownedByNewerCandidate
-						? undefined
-						: `side-agent/${authoritativeId}`;
-			}
-
-			const slotCwd = candidate.sessionCwd ? resolve(candidate.sessionCwd) : undefined;
-			const lastSessionInSlot =
-				slotCwd !== undefined &&
-				!candidates.some(
-					(c) =>
-						c.path !== candidate.path &&
-						c.sessionCwd !== undefined &&
-						resolve(c.sessionCwd) === slotCwd &&
-						c.modified > candidate.modified,
-				);
-
 			try {
 				ctx.ui.notify("Resuming side-agent…", "info");
 				const started = await startAgent(pi, ctx, {
 					task: `resume: ${taskPreview}`,
 					includeSummary: false,
-					resume: {
-						sessionPath: candidate.path,
-						sessionCwd: candidate.sessionCwd,
-						agentIdHint,
-						branch,
-						lastSessionInSlot,
-					},
+					resume: await resumeParamsFor(stateRoot, candidates, candidate),
 				});
 
 				const lines = [
@@ -3968,6 +4141,75 @@ export default function sideAgentsExtension(pi: ExtensionAPI) {
 			}
 		},
 	});
+
+	pi.registerCommand("agent-resume-crashed", {
+		description:
+			"Resume this session's crashed side agents (e.g. after a reboot), nested ones under their resumed parents; `all`: every crashed agent of the project",
+		handler: async (args, ctx) => {
+			const say = (message: string, level: "info" | "warning" | "error" = "info") =>
+				ctx.hasUI ? ctx.ui.notify(message, level) : console.log(message);
+			const arg = args.trim();
+			if (arg && arg !== "all") {
+				say("Usage: /agent-resume-crashed [all]", "error");
+				return;
+			}
+			const stateRoot = getStateRoot(ctx);
+			const agents = Object.values((await refreshAllAgents(stateRoot)).agents);
+			const self = getSelfIdentity();
+			const records = selectCrashedTree(agents, self, ctx.sessionManager.getSessionFile(), { all: arg === "all" });
+			if (records.length === 0) {
+				const others = agents.filter((a) => a.status === "crashed").length;
+				say(
+					`No crashed side agents from this session.${
+						others > 0 && !arg ? ` ${others} other crashed agent(s) in this project: /agent-resume-crashed all` : ""
+					}`,
+				);
+				return;
+			}
+			if (ctx.hasUI) {
+				const list = records.map((r) => `${"  ".repeat(Math.max(0, (r.depth ?? 1) - self.depth - 1))}${r.id}: ${r.task}`);
+				if (!(await ctx.ui.confirm(`Resume ${records.length} crashed side agent(s)?`, list.join("\n")))) return;
+				ctx.ui.notify("Resuming crashed side agents…", "info");
+			}
+			const lines = await resumeCrashedAgents(pi, ctx, records);
+			renderInfoMessage(pi, ctx, "side agents resumed", lines);
+			await renderStatusLine(pi, ctx).catch(() => {});
+		},
+	});
+
+	/** On startup: resume the agents named in $PI_SIDE_AGENTS_RESUME_CRASHED (tmux-snapshot restore),
+	 * else point out this session's crashed agents. */
+	async function handleCrashedOnStartup(ctx: ExtensionContext): Promise<void> {
+		const requested = (process.env[ENV_RESUME_CRASHED] ?? "").split(",").map((s) => s.trim()).filter(Boolean);
+		// once per process, and not inherited by anything this pi spawns
+		delete process.env[ENV_RESUME_CRASHED];
+		if (!ctx.hasUI) return;
+		const stateRoot = getStateRoot(ctx);
+		if (!(await fileExists(getMetaDir(stateRoot)))) return;
+		const agents = Object.values((await refreshAllAgents(stateRoot)).agents);
+		const self = getSelfIdentity();
+		if (requested.length > 0) {
+			const records = selectCrashedTree(agents, self, undefined, { ids: requested });
+			const notCrashed = requested.filter((id) => !records.some((r) => r.id === id));
+			if (records.length > 0) {
+				ctx.ui.notify(`Resuming ${records.length} crashed side agent(s)…`, "info");
+				const lines = await resumeCrashedAgents(pi, ctx, records);
+				if (notCrashed.length > 0) lines.push(`not resumed (not crashed or unknown): ${notCrashed.join(", ")}`);
+				renderInfoMessage(pi, ctx, "side agents resumed", lines);
+				await renderStatusLine(pi, ctx).catch(() => {});
+			} else {
+				ctx.ui.notify(`No crashed side agents to resume among: ${requested.join(", ")}`, "info");
+			}
+			return;
+		}
+		const mine = selectCrashedTree(agents, self, ctx.sessionManager.getSessionFile());
+		if (mine.length > 0) {
+			ctx.ui.notify(
+				`${mine.length} crashed side agent(s) from this session (${mine.map((r) => r.id).join(", ")}): /agent-resume-crashed`,
+				"warning",
+			);
+		}
+	}
 
 	type ToolTheme = { fg(color: string, text: string): string; bold(text: string): string };
 
@@ -4135,6 +4377,10 @@ export default function sideAgentsExtension(pi: ExtensionAPI) {
 				if (ctx.hasUI) ctx.ui.notify(`side-agent: failed to inject resume notice: ${stringifyError(err)}`, "warning");
 			});
 			await warnIfFinishScriptIgnoresParentBranch(pi, ctx).catch(() => {});
+			// not awaited: resuming spawns windows and waits for their shells
+			void handleCrashedOnStartup(ctx).catch((err) => {
+				if (ctx.hasUI) ctx.ui.notify(`side-agent: crashed-agent check failed: ${stringifyError(err)}`, "warning");
+			});
 		}
 		ensureStatusPoller(pi, ctx);
 	});
@@ -4161,4 +4407,13 @@ export default function sideAgentsExtension(pi: ExtensionAPI) {
 }
 
 /** Internals exposed for unit tests only (Pi loads just the default export). */
-export const __testing = { allocateWorktree, allocateWorktreeUnlocked, withFileLock, formatStatusLine, listResumableSessions, resolveRequestedModel };
+export const __testing = {
+	allocateWorktree,
+	allocateWorktreeUnlocked,
+	withFileLock,
+	formatStatusLine,
+	listResumableSessions,
+	resolveRequestedModel,
+	selectCrashedTree,
+	isAgentWindowMatch,
+};

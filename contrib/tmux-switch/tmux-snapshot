@@ -7,7 +7,7 @@
   tmux-snapshot save                 snapshot all sessions now (tmux-switch does this on every popup)
   tmux-snapshot list                 saved snapshots, newest first
   tmux-snapshot topics [SNAPSHOT]    in-flight topics as markdown, by project (default: live state)
-  tmux-snapshot restore [SNAPSHOT] [-n] [-y] [--run-cmds] [--side-agents=skip|plain]
+  tmux-snapshot restore [SNAPSHOT] [-n] [-y] [--run-cmds] [--side-agents=parent|skip|plain]
                                      recreate windows from a snapshot (default: newest one taken
                                      under a previous tmux server, i.e. before the reboot)
 
@@ -21,8 +21,11 @@ Restore per window kind:
   pi          new window in the same cwd, runs `pi --session <file>` (file from @pi_session, which
               tmux-agent-state.ts publishes); without it `pi --continue` if it was the only pi in
               that cwd, else `pi --resume` is typed but not run
-  side-agent  skipped by default: resume it with /agent-resume in the parent pi session so it is
-              tracked again; --side-agents=plain runs a plain untracked `pi --session` in the worktree
+  side-agent  resumed by the main pi at the top of its tree: that pi starts with
+              PI_SIDE_AGENTS_RESUME_CRASHED=<ids> and pi-side-agents brings the agents back (own
+              window, worktree, branch; nested ones under their parent agent). --side-agents=skip
+              leaves it to a manual /agent-resume-crashed, --side-agents=plain runs a plain
+              untracked `pi --session` in the worktree
   cmd         the foreground command line is typed into the shell, run only with --run-cmds
   shell       just the shell in the same cwd
 Windows whose pi session is already open are skipped, as are other windows as long as the tmux
@@ -55,7 +58,6 @@ HISTORY_DIR = os.path.join(STATE_DIR, "history")
 HISTORY_KEEP = 200
 SHELLS = {"bash", "zsh", "sh", "fish", "dash"}
 VOLATILE = ("active", "agent_state", "agent_since")  # changes to these alone don't make a new history entry
-LAUNCH_SESSION_RE = re.compile(r"^SESSION_FILE='([^']*)'$", re.M)
 
 
 # ---------------------------------------------------------------- save
@@ -71,10 +73,13 @@ def foreground_cmdline(pane_pid: int) -> list[str] | None:
     except (OSError, ValueError, IndexError):
         return None
     argv = [a.decode(errors="replace") for a in raw.split(b"\0")]
-    if argv and argv[-1] == "":  # the terminating NUL
+    padding = 0
+    while argv and argv[-1] == "":  # the terminating NUL, or padding of a rewritten process title
         argv.pop()
-    if len(argv) == 1:  # process title rewritten in place (pi does this): "pi" + padding
-        argv = [argv[0].rstrip()]
+        padding += 1
+    if len(argv) == 1 and (padding > 1 or argv[0] != argv[0].rstrip()):
+        # process title rewritten in place (pi, npm do this): "npm run start" + padding
+        argv = argv[0].split()
     return argv or None
 
 
@@ -82,16 +87,19 @@ def side_agent_launch(cmdline: list[str]) -> str:
     return next((a for a in cmdline if a.endswith("/launch.sh") and "/.pi/side-agents/runtime/" in a), "")
 
 
-def launch_session_file(cmdline: list[str]) -> str:
-    """Session file of a side agent, from the SESSION_FILE= line of its launch.sh (not for --fork:
-    there it is the fork source)."""
+def launch_var(cmdline: list[str], name: str) -> str:
+    """A NAME='value' assignment from a side agent's launch.sh."""
     try:
         with open(side_agent_launch(cmdline)) as f:
-            text = f.read()
+            m = re.search(rf"^{name}='([^']*)'$", f.read(), re.M)
     except OSError:
         return ""
-    m = LAUNCH_SESSION_RE.search(text)
-    return m.group(1) if m and "SESSION_FLAG='--session'" in text else ""
+    return m.group(1) if m else ""
+
+
+def launch_session_file(cmdline: list[str]) -> str:
+    """Session file of a side agent, from its launch.sh (not for --fork: there it is the fork source)."""
+    return launch_var(cmdline, "SESSION_FILE") if launch_var(cmdline, "SESSION_FLAG") == "--session" else ""
 
 
 def window_record(w) -> dict:
@@ -109,13 +117,14 @@ def window_record(w) -> dict:
     else:
         kind = "cmd"
     pi_session = w.pi_session or (launch_session_file(cmdline or []) if kind == "side-agent" else "")
+    agent_id = w.agent_id or (launch_var(cmdline or [], "AGENT_ID") if kind == "side-agent" else "")
     return {
         "session": w.session, "index": w.idx, "id": w.wid, "name": w.name, "auto_rename": w.auto_rename,
         "active": w.active, "path": w.path, "dir_gone": w.gone, "project": w.root, "kind": kind,
         "cmd": w.cmd, "cmdline": cmdline if kind == "cmd" and cmdline else [],
         "pi_session": pi_session, "pi_summary": ts.pi_summary(w.title),
         "agent_state": w.state, "agent_since": w.since,
-        "side_agent": {"id": w.agent_id, "parent": w.parent_agent, "parent_window": w.parent_win} if kind == "side-agent" else None,
+        "side_agent": {"id": agent_id, "parent": w.parent_agent, "parent_window": w.parent_win} if kind == "side-agent" else None,
     }
 
 
@@ -292,6 +301,26 @@ def restore(snap: dict, *, dry_run: bool, yes: bool, run_cmds: bool, side_agents
     for w in snap["windows"]:
         if w["kind"] in ("pi", "side-agent"):
             pis_per_cwd[w["path"]] = pis_per_cwd.get(w["path"], 0) + 1
+    by_wid = {w["id"]: w for w in snap["windows"]}
+    by_agent = {w["side_agent"]["id"]: w for w in snap["windows"] if w.get("side_agent") and w["side_agent"]["id"]}
+
+    def root_pi(w: dict) -> dict | None:
+        """The window at the top of a side agent's tree: a main pi (resumes the whole tree), or a
+        shell where the main pi has exited (a new main pi started there adopts the tree)."""
+        seen: set[str] = set()
+        cur: dict | None = w
+        while cur is not None and cur["kind"] == "side-agent" and cur["id"] not in seen:
+            seen.add(cur["id"])
+            sa = cur.get("side_agent") or {}
+            nxt = by_wid.get(sa.get("parent_window") or "") or by_agent.get(sa.get("parent") or "")
+            if nxt is None and not sa.get("parent") and not sa.get("parent_window"):
+                # untagged agent of a main session: the project's only main pi, if any
+                mains = [x for x in snap["windows"] if x["kind"] == "pi" and x["path"] == cur["project"]]
+                nxt = mains[0] if len(mains) == 1 else None
+            cur = nxt
+        return cur if cur is not None and cur["kind"] in ("pi", "shell") else None
+
+    resume_by_root: dict[str, list[str]] = {}  # main pi window id -> side agents it resumes
     plan: list[tuple[dict, str, str | None, bool]] = []  # (window, what, keys to type, press Enter)
     skipped: list[str] = []
     seen_ids: set[str] = set()
@@ -311,11 +340,18 @@ def restore(snap: dict, *, dry_run: bool, yes: bool, run_cmds: bool, side_agents
             skipped.append(f"{label}: already there")
             continue
         kind = w["kind"]
-        if kind == "side-agent" and side_agents == "skip":
-            sa = w.get("side_agent") or {}
-            parent = next((p for p in snap["windows"] if p["id"] == sa.get("parent_window")), None)
-            where = f" in {parent['session']}:{parent['index']} ({parent['pi_summary'] or parent['name']})" if parent else ""
-            skipped.append(f"{label}: side agent {sa.get('id') or '?'} — /agent-resume{where}")
+        if kind == "side-agent" and side_agents in ("parent", "skip"):
+            aid = (w.get("side_agent") or {}).get("id") or "?"
+            root = root_pi(w)
+            where = f"{root['session']}:{root['index']}" if root else ""
+            if side_agents == "parent" and root and aid != "?":
+                resume_by_root.setdefault(root["id"], []).append(aid)
+                skipped.append(f"{label}: side agent {aid} — resumed by the {'pi' if root['kind'] == 'pi' else 'new main pi'} in {where}")
+            elif root:
+                skipped.append(f"{label}: side agent {aid} — /agent-resume-crashed in the pi in {where}")
+            else:
+                skipped.append(f"{label}: side agent {aid} — no parent pi in the snapshot: "
+                               f"/agent-resume-crashed all in a pi in {ts.pretty_path(w['project'])}")
             continue
         if kind in ("pi", "side-agent"):
             if known_pi:
@@ -330,6 +366,18 @@ def restore(snap: dict, *, dry_run: bool, yes: bool, run_cmds: bool, side_agents
             plan.append((w, c + ("" if run_cmds else "  (typed only)"), c, run_cmds))
         else:
             plan.append((w, "shell", None, False))
+
+    # main pis bring back their side-agent trees: pi-side-agents resumes the listed agents on startup
+    for i, (w, what, keys, enter) in enumerate(plan):
+        ids = resume_by_root.pop(w["id"], None)
+        env = f"PI_SIDE_AGENTS_RESUME_CRASHED={','.join(ids or [])}"
+        if ids and keys:
+            plan[i] = (w, f"{what} + resumes {', '.join(ids)}", f"{env} {keys}", enter)
+        elif ids:  # the main pi of these agents had exited: a new one adopts them
+            plan[i] = (w, f"new main pi, resumes {', '.join(ids)}", f"{env} pi", True)
+    for wid, ids in resume_by_root.items():  # their pi is still running (or not restorable)
+        r = by_wid[wid]
+        skipped.append(f"{r['session']}:{r['index']} {r['name']}: not restored here — run /agent-resume-crashed in it for {', '.join(ids)}")
 
     print(f"Snapshot {snap['saved_at']} ({snap['host']}), {len(snap['windows'])} windows\n")
     for w, what, _, _ in plan:
@@ -392,9 +440,9 @@ def main() -> None:
     elif cmd == "topics":
         cmd_topics(load(resolve(pos[0], previous_server=False)) if pos else take())
     elif cmd == "restore":
-        side = next((f.split("=", 1)[1] for f in flags if f.startswith("--side-agents=")), "skip")
-        if side not in ("skip", "plain"):
-            sys.exit("--side-agents must be skip or plain")
+        side = next((f.split("=", 1)[1] for f in flags if f.startswith("--side-agents=")), "parent")
+        if side not in ("parent", "skip", "plain"):
+            sys.exit("--side-agents must be parent, skip or plain")
         path = resolve(pos[0] if pos else None, previous_server=True)
         snap = load(path)
         if snap is None:
