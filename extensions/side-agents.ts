@@ -1976,20 +1976,26 @@ type RefreshRuntimeResult = {
 async function refreshOneAgentRuntime(
 	stateRoot: string,
 	record: AgentRecord,
-	/** Snapshot from listTmuxWindows() taken after `record` was loaded; saves a tmux call per agent. */
-	windows?: Map<string, TmuxWindowIdentity>,
+	options: {
+		/** Snapshot from listTmuxWindows() taken after `record` was loaded; saves a tmux call per agent. */
+		windows?: Map<string, TmuxWindowIdentity>;
+		/** Lock-free probe: compute the outcome on `record` but touch nothing on disk. */
+		probeOnly?: boolean;
+	} = {},
 ): Promise<RefreshRuntimeResult> {
+	const { windows, probeOnly } = options;
 	if (record.status === "done") {
-		await cleanupWorktreeLockBestEffort(record.worktreePath, record.id);
+		if (!probeOnly) await cleanupWorktreeLockBestEffort(record.worktreePath, record.id);
 		return { removeFromRegistry: true };
 	}
 
 	if (record.exitFile && (await fileExists(record.exitFile))) {
 		const exit = (await readJsonFile<ExitMarker>(record.exitFile)) ?? {};
 		if (typeof exit.exitCode === "number") {
-			const exitChanged = record.exitCode !== exit.exitCode;
+			const finishedAt = exit.finishedAt ?? record.finishedAt ?? nowIso();
+			const exitChanged = record.exitCode !== exit.exitCode || record.finishedAt !== finishedAt;
 			record.exitCode = exit.exitCode;
-			record.finishedAt = exit.finishedAt ?? record.finishedAt ?? nowIso();
+			record.finishedAt = finishedAt;
 			const changed = await setRecordStatus(stateRoot, record, exit.exitCode === 0 ? "done" : "failed");
 			// Don't bump updatedAt on every poll of an already-failed agent: an
 			// unchanged record must not force refreshAllAgents to take the lock.
@@ -1999,7 +2005,7 @@ async function refreshOneAgentRuntime(
 			if (exit.exitCode === 0) {
 				// Only release worktree lock for successful agents; failed agents
 				// keep it so the workspace is not reused until explicitly cleared.
-				await cleanupWorktreeLockBestEffort(record.worktreePath, record.id);
+				if (!probeOnly) await cleanupWorktreeLockBestEffort(record.worktreePath, record.id);
 				return { removeFromRegistry: true };
 			}
 			return { removeFromRegistry: false };
@@ -2059,19 +2065,20 @@ async function refreshAllAgents(stateRoot: string): Promise<RegistryFile> {
 	// snapshot first (registry writes are atomic renames) and only take the lock
 	// — redoing the probe on fresh data — when something would actually change.
 	const snapshot = await loadRegistry(stateRoot);
+	if (Object.keys(snapshot.agents).length === 0) return snapshot;
 	const probe = JSON.parse(JSON.stringify(snapshot)) as RegistryFile;
 	const probeWindows = listTmuxWindows();
 	let changed = false;
 	for (const record of Object.values(probe.agents)) {
-		const refreshed = await refreshOneAgentRuntime(stateRoot, record, probeWindows);
+		const refreshed = await refreshOneAgentRuntime(stateRoot, record, { windows: probeWindows, probeOnly: true });
 		if (refreshed.removeFromRegistry) changed = true;
 	}
 	if (!changed && JSON.stringify(probe) === JSON.stringify(snapshot)) return snapshot;
 
 	return mutateRegistry(stateRoot, async (registry) => {
-		const windows = listTmuxWindows();
+		const windows = Object.keys(registry.agents).length > 0 ? listTmuxWindows() : undefined;
 		for (const [agentId, record] of Object.entries(registry.agents)) {
-			const refreshed = await refreshOneAgentRuntime(stateRoot, record, windows);
+			const refreshed = await refreshOneAgentRuntime(stateRoot, record, { windows });
 			if (refreshed.removeFromRegistry) {
 				delete registry.agents[agentId];
 			}
@@ -3871,7 +3878,20 @@ function emitStatusTransitions(
 	}
 }
 
-async function renderStatusLine(pi: ExtensionAPI, ctx: ExtensionContext, options?: { emitTransitions?: boolean }): Promise<void> {
+let renderStatusQueue: Promise<void> = Promise.resolve();
+
+/**
+ * Renders are serialized within the process: refreshAllAgents may return a
+ * lock-free snapshot, so an older render finishing after a newer one would
+ * replay stale statuses into the transition history (bogus notices).
+ */
+function renderStatusLine(pi: ExtensionAPI, ctx: ExtensionContext, options?: { emitTransitions?: boolean }): Promise<void> {
+	const next = renderStatusQueue.then(() => renderStatusLineNow(pi, ctx, options));
+	renderStatusQueue = next.catch(() => {});
+	return next;
+}
+
+async function renderStatusLineNow(pi: ExtensionAPI, ctx: ExtensionContext, options?: { emitTransitions?: boolean }): Promise<void> {
 	if (!ctx.hasUI) return;
 
 	const stateRoot = getStateRoot(ctx);
