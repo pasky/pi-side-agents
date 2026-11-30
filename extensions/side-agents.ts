@@ -1842,10 +1842,34 @@ function tmuxTagAgentWindow(
  * than the agent. Without `agentId`, only existence is checked.
  */
 function tmuxWindowExists(windowId: string, agentId?: string, agentStartedAt?: string): boolean {
-	const result = run("tmux", ["display-message", "-p", "-t", windowId, "#{window_id}|#{start_time}|#{@side_agent_id}"]);
+	const result = run("tmux", ["display-message", "-p", "-t", windowId, TMUX_WINDOW_IDENTITY_FORMAT]);
 	if (!result.ok) return false;
-	const [id, serverStart, ...tag] = result.stdout.replace(/\r?\n$/, "").split("|");
-	return isAgentWindowMatch({ id, serverStart, tag: tag.join("|") }, windowId, agentId, agentStartedAt);
+	return isAgentWindowMatch(parseTmuxWindowIdentity(result.stdout), windowId, agentId, agentStartedAt);
+}
+
+const TMUX_WINDOW_IDENTITY_FORMAT = "#{window_id}|#{start_time}|#{@side_agent_id}";
+
+type TmuxWindowIdentity = { id?: string; serverStart?: string; tag?: string };
+
+function parseTmuxWindowIdentity(line: string): TmuxWindowIdentity {
+	const [id, serverStart, ...tag] = line.replace(/\r?\n$/, "").split("|");
+	return { id, serverStart, tag: tag.join("|") };
+}
+
+/**
+ * All windows of the current tmux server in one call, keyed by window id;
+ * undefined when tmux can't be queried. Only valid for records loaded before
+ * the call: a window created afterwards is (correctly) missing from it.
+ */
+function listTmuxWindows(): Map<string, TmuxWindowIdentity> | undefined {
+	const result = run("tmux", ["list-windows", "-a", "-F", TMUX_WINDOW_IDENTITY_FORMAT]);
+	if (!result.ok) return undefined;
+	const windows = new Map<string, TmuxWindowIdentity>();
+	for (const line of splitLines(result.stdout)) {
+		const window = parseTmuxWindowIdentity(line);
+		if (window.id) windows.set(window.id, window);
+	}
+	return windows;
 }
 
 function isAgentWindowMatch(
@@ -1949,7 +1973,12 @@ type RefreshRuntimeResult = {
 	removeFromRegistry: boolean;
 };
 
-async function refreshOneAgentRuntime(stateRoot: string, record: AgentRecord): Promise<RefreshRuntimeResult> {
+async function refreshOneAgentRuntime(
+	stateRoot: string,
+	record: AgentRecord,
+	/** Snapshot from listTmuxWindows() taken after `record` was loaded; saves a tmux call per agent. */
+	windows?: Map<string, TmuxWindowIdentity>,
+): Promise<RefreshRuntimeResult> {
 	if (record.status === "done") {
 		await cleanupWorktreeLockBestEffort(record.worktreePath, record.id);
 		return { removeFromRegistry: true };
@@ -1958,10 +1987,13 @@ async function refreshOneAgentRuntime(stateRoot: string, record: AgentRecord): P
 	if (record.exitFile && (await fileExists(record.exitFile))) {
 		const exit = (await readJsonFile<ExitMarker>(record.exitFile)) ?? {};
 		if (typeof exit.exitCode === "number") {
+			const exitChanged = record.exitCode !== exit.exitCode;
 			record.exitCode = exit.exitCode;
 			record.finishedAt = exit.finishedAt ?? record.finishedAt ?? nowIso();
 			const changed = await setRecordStatus(stateRoot, record, exit.exitCode === 0 ? "done" : "failed");
-			if (!changed) {
+			// Don't bump updatedAt on every poll of an already-failed agent: an
+			// unchanged record must not force refreshAllAgents to take the lock.
+			if (!changed && exitChanged) {
 				record.updatedAt = nowIso();
 			}
 			if (exit.exitCode === 0) {
@@ -1978,7 +2010,10 @@ async function refreshOneAgentRuntime(stateRoot: string, record: AgentRecord): P
 		return { removeFromRegistry: false };
 	}
 
-	const live = tmuxWindowExists(record.tmuxWindowId, record.id, record.startedAt);
+	const windowId = record.tmuxWindowId;
+	const live = windows
+		? isAgentWindowMatch(windows.get(windowId) ?? {}, windowId, record.id, record.startedAt)
+		: tmuxWindowExists(windowId, record.id, record.startedAt);
 	if (live) {
 		if (record.status === "allocating_worktree" || record.status === "spawning_tmux") {
 			await setRecordStatus(stateRoot, record, "running");
@@ -2017,9 +2052,26 @@ async function refreshAgent(stateRoot: string, agentId: string): Promise<AgentRe
 async function refreshAllAgents(stateRoot: string): Promise<RegistryFile> {
 	// Don't create the meta dir just to discover there are no agents.
 	if (!(await fileExists(getMetaDir(stateRoot)))) return emptyRegistry();
+
+	// Every UI session polls this every few seconds, so with dozens of agents the
+	// registry lock must not be held across per-agent probing: that saturated it
+	// and starved agent-send/agent-start into lock timeouts. Probe a lock-free
+	// snapshot first (registry writes are atomic renames) and only take the lock
+	// — redoing the probe on fresh data — when something would actually change.
+	const snapshot = await loadRegistry(stateRoot);
+	const probe = JSON.parse(JSON.stringify(snapshot)) as RegistryFile;
+	const probeWindows = listTmuxWindows();
+	let changed = false;
+	for (const record of Object.values(probe.agents)) {
+		const refreshed = await refreshOneAgentRuntime(stateRoot, record, probeWindows);
+		if (refreshed.removeFromRegistry) changed = true;
+	}
+	if (!changed && JSON.stringify(probe) === JSON.stringify(snapshot)) return snapshot;
+
 	return mutateRegistry(stateRoot, async (registry) => {
+		const windows = listTmuxWindows();
 		for (const [agentId, record] of Object.entries(registry.agents)) {
-			const refreshed = await refreshOneAgentRuntime(stateRoot, record);
+			const refreshed = await refreshOneAgentRuntime(stateRoot, record, windows);
 			if (refreshed.removeFromRegistry) {
 				delete registry.agents[agentId];
 			}
