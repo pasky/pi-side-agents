@@ -245,12 +245,12 @@ When the parent (or tools) refresh an agent record:
 - If `exit.json` exists:
   - sets `exitCode` + `finishedAt`
   - marks status `done` for exit code `0`, else `failed`
-  - removes `.pi/active.lock`
+  - removes `.pi/active.lock` (exit code `0` only; a failed agent keeps it until cleared)
   - **auto-prunes** successful (`exitCode=0`) agents from registry
 - If the tmux window is gone but no exit marker was recorded:
   - marks `crashed`
   - sets `error: "tmux window disappeared before an exit marker was recorded"` if missing
-  - removes `.pi/active.lock`
+  - keeps `.pi/active.lock` (the slot stays blocked until the agent is cleared via `/agents`)
 
 ### 7.3 Statuses
 

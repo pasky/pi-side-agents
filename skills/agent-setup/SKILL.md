@@ -225,7 +225,8 @@ while true; do
 
   if [[ "$merge_status" -eq 0 ]]; then
     echo "[side-agent-finish] Success: fast-forwarded $MAIN_BRANCH to include $BRANCH in parent checkout."
-    rm -f "$(pwd)/.pi/active.lock" || true
+    # Keep .pi/active.lock: the agent may continue working after a merge; the
+    # extension releases the lock when the agent exits cleanly.
     exit 0
   fi
 
