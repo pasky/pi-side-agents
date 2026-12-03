@@ -358,5 +358,5 @@ Input:
 
 Prefix rules:
 
-- `!` — send Ctrl+C first; if there is more text after `!`, wait ~300ms, then send it.
+- `!` — send Escape first (Pi's abort key: stops the running turn/tool; queued steering messages are restored into the editor and get submitted together with the follow-up); if there is more text after `!`, wait ~300ms, then send it.
 - `/` — forwarded as-is; Pi interprets it as a slash command.

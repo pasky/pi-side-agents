@@ -67,7 +67,7 @@
 - [x] Audit and harden tool contracts:
   - `agent-start` success response now includes `ok: true` (consistent with error shape).
   - `agent-wait-any` fails fast (`{ ok: false }`) on first-pass unknown IDs instead of looping forever.
-  - `agent-send` inserts a 300 ms pause after C-c interrupt so Pi can return to prompt before text lands.
+  - `agent-send` inserts a 300 ms pause after the Escape interrupt so Pi can return to prompt before text lands.
   - `agent-check`, `agent-wait-any`, `agent-send` tools now wrapped in try/catch (registry lock timeout no longer propagates as an unhandled throw).
   - Tool descriptions updated to document exact input/output shapes, prefix semantics, and signal behaviour.
 - [x] Add unit test suite (`tests/unit/tool-contract.test.mjs`, `npm run test:unit`) — 19 tests covering pure helpers, JSON shapes, `waitForAny` fail-fast, interrupt prefix stripping, branch naming.

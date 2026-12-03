@@ -1932,7 +1932,11 @@ async function tmuxWaitForShellReady(windowId: string, timeoutMs = 5000): Promis
 }
 
 function tmuxInterrupt(windowId: string): void {
-	run("tmux", ["send-keys", "-t", windowId, "C-c"]);
+	// Pi's abort key (app.interrupt) is Escape. Ctrl+C is app.clear — it only
+	// clears the editor, and a second one within 500 ms exits Pi. Send exactly
+	// one Escape: two in quick succession at an idle prompt trigger Pi's
+	// double-escape action (/tree or /fork).
+	run("tmux", ["send-keys", "-t", windowId, "Escape"]);
 }
 
 function tmuxSendPrompt(windowId: string, prompt: string): void {

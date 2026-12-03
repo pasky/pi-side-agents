@@ -1235,10 +1235,9 @@ done
 //     < 3 s (not an infinite polling loop).  Verified via session JSONL +
 //     timestamp delta between the toolCall and toolResult entries.
 //
-//  4. agent-send !text — C-c interrupt followed by follow-up text: both the
-//     interrupt *and* the unique follow-up token must appear in the child
-//     backlog, exercising the 300 ms sleep fix that prevents the follow-up
-//     text from racing with the interrupt.
+//  4. agent-send !text — Escape interrupt followed by follow-up text: the
+//     child's running turn must actually be aborted, and the unique follow-up
+//     token must then appear in the child backlog (300 ms sleep fix).
 //
 //  5. agent-wait-any behavior after successful cleanup — when an agent exits
 //     with code 0 and is auto-pruned from registry, waiting on that id should
@@ -1296,7 +1295,7 @@ test(
 
 		// Cleanup — wait for child Pi to boot before sending !/quit so the
 		// interrupt is delivered while Pi is at an interactive prompt.
-		// Without this, C-c arrives before Pi is ready and is discarded,
+		// Without this, the interrupt arrives before Pi is ready and is discarded,
 		// leaving the agent running until waitForAgent(terminal) times out.
 		await waitForChildPiBooted(harness, agentId, 120_000);
 
@@ -1558,8 +1557,8 @@ test(
 );
 
 // ---------------------------------------------------------------------------
-// Test 4 — agent-send !text: C-c interrupt + follow-up text both land in the
-// child backlog.
+// Test 4 — agent-send !text: Escape interrupt really aborts a busy child, and
+// the follow-up text lands in the child backlog.
 //
 // WHY THIS IS A GENUINE END-TO-END INTEGRATION TEST:
 //
@@ -1568,13 +1567,15 @@ test(
 //   3. The tool sends real keystrokes (including interrupt + 300 ms pause).
 //   4. Assertions read the real child backlog.log for unique tokens.
 //
-// Bug fixed: before the 300 ms sleep fix, C-c was followed immediately by the
-// follow-up text.  If Pi's interrupt handler was still running when the text
-// arrived, the text was dropped or misrouted.  Removing the sleep reproduces
-// the race; the test would time out on waitForBacklogContains.
+// Bugs covered:
+//  - `!` used to send Ctrl+C, which in Pi only clears the editor (Escape is
+//    the abort key), so the busy turn kept running and the follow-up merely
+//    got queued as steering. The abort assertion below catches that.
+//  - Without the 300 ms sleep the follow-up text can race the abort handler
+//    and get dropped; waitForBacklogContains(interruptToken) catches that.
 // ---------------------------------------------------------------------------
 test(
-	"integration: agent-send !text — C-c interrupt + unique follow-up token both arrive in child backlog",
+	"integration: agent-send !text — Escape aborts a busy child, then unique follow-up token arrives",
 	{ timeout: TEST_TIMEOUT },
 	async (t) => {
 		if (!assertAuthOrSkip(t)) return;
@@ -1592,9 +1593,24 @@ test(
 		assert.equal(plainSend.payload.ok, true, `plain agent-send should succeed: ${JSON.stringify(plainSend.payload)}`);
 		await waitForBacklogContains(harness, agentId, plainToken, 60_000);
 
-		// Step 2: interrupt + follow-up text using the ! prefix.
-		// This exercises the race-condition fix: C-c → sleep(300 ms) → send text.
-		// The unique token is generated after Step 1 completes so timestamps differ.
+		// Step 2: make the child busy with a long-running bash command.
+		const busySend = await callAgentSendTool(
+			harness,
+			agentId,
+			"Use your bash tool to run exactly this command and nothing else, then wait for it: sleep 600",
+			60_000,
+		);
+		assert.equal(busySend.payload.ok, true, `busy agent-send should succeed: ${JSON.stringify(busySend.payload)}`);
+		await waitForBacklogContains(harness, agentId, "sleep 600", 60_000);
+		const abortedRe = /(?:Command|Operation) aborted/;
+		assert.ok(
+			!abortedRe.test(normalizeScreen(await readFile(join(harness.repoRoot, ".pi", "side-agents", "runtime", agentId, "backlog.log"), "utf8"))),
+			"backlog should not show an abort before the interrupt is sent",
+		);
+
+		// Step 3: interrupt + follow-up text using the ! prefix.
+		// Escape → sleep(300 ms) → send text. The busy turn must be aborted
+		// (well before `sleep 600` could finish), and the follow-up must land.
 		const interruptToken = `after-interrupt-${Date.now()}`;
 		const interruptSend = await callAgentSendTool(harness, agentId, `!${interruptToken}`, 60_000);
 		assert.equal(interruptSend.payload.ok, true, `interrupt agent-send should succeed: ${JSON.stringify(interruptSend.payload)}`);
@@ -1602,9 +1618,10 @@ test(
 		// The follow-up token MUST appear in the child's real backlog.log file.
 		// Without the 300 ms sleep the token can be dropped in the interrupt-
 		// handler race; this assertion would time out, catching the regression.
+		await waitForBacklogContains(harness, agentId, abortedRe, 60_000);
 		await waitForBacklogContains(harness, agentId, interruptToken, 60_000);
 
-		// Step 3: cleanup — bare "!" (interrupt-only, no text) sends /quit.
+		// Step 4: cleanup — bare "!" (interrupt-only, no text) sends /quit.
 		// The bare-interrupt path skips the 300 ms sleep; this confirms that the
 		// no-follow-up branch is handled cleanly (no dangling send, no extra sleep).
 		const quitSend = await callAgentSendTool(harness, agentId, "!/quit", 60_000);
