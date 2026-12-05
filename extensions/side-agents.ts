@@ -1939,6 +1939,11 @@ function tmuxInterrupt(windowId: string): void {
 	run("tmux", ["send-keys", "-t", windowId, "Escape"]);
 }
 
+function tmuxClearEditor(windowId: string): void {
+	// Ctrl+C is Pi's app.clear (a single press only clears the editor).
+	run("tmux", ["send-keys", "-t", windowId, "C-c"]);
+}
+
 function tmuxSendPrompt(windowId: string, prompt: string): void {
 	const loaded = run("tmux", ["load-buffer", "-"], { input: prompt });
 	if (!loaded.ok) {
@@ -3306,6 +3311,12 @@ async function sendToAgent(
 			// Brief pause so Pi can finish handling the interrupt and return to an
 			// interactive prompt before the follow-up text lands in the pane.
 			await sleep(300);
+			if (payload.startsWith("/")) {
+				// Aborting restores queued steering messages into the editor, and a
+				// slash command only runs when it is the entire submission — so drop
+				// the restored text. (Plain follow-up text is deliberately merged.)
+				tmuxClearEditor(record.tmuxWindowId);
+			}
 		}
 	}
 	if (payload.length > 0) {
@@ -4499,7 +4510,7 @@ export default function sideAgentsExtension(pi: ExtensionAPI) {
 			"Send a steering/follow-up prompt to a child agent's tmux pane. Returns { ok: boolean, message: string, warning?: string }.",
 		parameters: Type.Object({
 			id: Type.String({ description: "Agent id" }),
-			prompt: Type.String({ description: "Prompt text to send (prefix with '!' to interrupt first instead of organic steering, '/' for slash commands — e.g. exactly '/quit' to close the child; the slash command must be the entire prompt)" }),
+			prompt: Type.String({ description: "Prompt text to send (prefix with '!' to first abort the child's current turn instead of organic steering — queued steering is merged into the follow-up text, '/' for slash commands — e.g. exactly '/quit' to close the child; the slash command must be the entire prompt)" }),
 		}),
 		async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
 			try {

@@ -372,6 +372,14 @@ async function findSessionJsonlFiles(dir) {
 	return results;
 }
 
+/** Flatten a session message's content (string or content-part array) to text. */
+function messageText(message) {
+	const content = message?.content;
+	if (typeof content === "string") return content;
+	if (!Array.isArray(content)) return "";
+	return content.map((part) => (typeof part?.text === "string" ? part.text : "")).join("\n");
+}
+
 async function readParentSessionEntries(harness) {
 	const files = await findSessionJsonlFiles(harness.parentSessionDir);
 	if (files.length === 0) return [];
@@ -1236,8 +1244,9 @@ done
 //     timestamp delta between the toolCall and toolResult entries.
 //
 //  4. agent-send !text — Escape interrupt followed by follow-up text: the
-//     child's running turn must actually be aborted, and the unique follow-up
-//     token must then appear in the child backlog (300 ms sleep fix).
+//     child's running bash call must actually be aborted and the follow-up
+//     submitted (checked in the child session); !/quit with queued steering
+//     must still close the child.
 //
 //  5. agent-wait-any behavior after successful cleanup — when an agent exits
 //     with code 0 and is auto-pruned from registry, waiting on that id should
@@ -1558,7 +1567,7 @@ test(
 
 // ---------------------------------------------------------------------------
 // Test 4 — agent-send !text: Escape interrupt really aborts a busy child, and
-// the follow-up text lands in the child backlog.
+// the follow-up text is submitted; !/quit works even with queued steering.
 //
 // WHY THIS IS A GENUINE END-TO-END INTEGRATION TEST:
 //
@@ -1570,9 +1579,11 @@ test(
 // Bugs covered:
 //  - `!` used to send Ctrl+C, which in Pi only clears the editor (Escape is
 //    the abort key), so the busy turn kept running and the follow-up merely
-//    got queued as steering. The abort assertion below catches that.
+//    got queued as steering. The session abort assertion catches that.
 //  - Without the 300 ms sleep the follow-up text can race the abort handler
-//    and get dropped; waitForBacklogContains(interruptToken) catches that.
+//    and get dropped.
+//  - Abort restores queued steering into the editor, so `!/quit` used to be
+//    submitted as "<queued>\n\n/quit" and never closed the child.
 // ---------------------------------------------------------------------------
 test(
 	"integration: agent-send !text — Escape aborts a busy child, then unique follow-up token arrives",
@@ -1585,45 +1596,51 @@ test(
 		const started = await startAgentViaSlashCommand(harness, "interrupt follow-up test");
 		const agentId = started.id;
 		await waitForChildPiBooted(harness, agentId, 120_000);
+		const childSessionPath = await waitForChildSessionPath(harness, agentId);
 
-		// Step 1: plain send — confirm the basic send path works end-to-end.
-		// A unique token avoids false-positive matches from prior test runs.
-		const plainToken = `plain-send-${Date.now()}`;
-		const plainSend = await callAgentSendTool(harness, agentId, plainToken, 60_000);
-		assert.equal(plainSend.payload.ok, true, `plain agent-send should succeed: ${JSON.stringify(plainSend.payload)}`);
-		await waitForBacklogContains(harness, agentId, plainToken, 60_000);
+		// Make the child busy in a bash call. The readiness marker is computed by
+		// the shell, so it only shows up in the pane once bash is really running
+		// (the echoed instruction contains the unexpanded `$((...))`).
+		const makeBusy = async (n) => {
+			const send = await callAgentSendTool(
+				harness,
+				agentId,
+				`Use your bash tool to run exactly this command and nothing else, then wait for it: echo BUSY_$((${n}*1000)); sleep 600`,
+				60_000,
+			);
+			assert.equal(send.payload.ok, true, `busy agent-send should succeed: ${JSON.stringify(send.payload)}`);
+			await waitForBacklogContains(harness, agentId, `BUSY_${n * 1000}`, 90_000);
+		};
 
-		// Step 2: make the child busy with a long-running bash command.
-		const busySend = await callAgentSendTool(
-			harness,
-			agentId,
-			"Use your bash tool to run exactly this command and nothing else, then wait for it: sleep 600",
-			60_000,
-		);
-		assert.equal(busySend.payload.ok, true, `busy agent-send should succeed: ${JSON.stringify(busySend.payload)}`);
-		await waitForBacklogContains(harness, agentId, "sleep 600", 60_000);
-		const abortedRe = /(?:Command|Operation) aborted/;
-		assert.ok(
-			!abortedRe.test(normalizeScreen(await readFile(join(harness.repoRoot, ".pi", "side-agents", "runtime", agentId, "backlog.log"), "utf8"))),
-			"backlog should not show an abort before the interrupt is sent",
-		);
-
-		// Step 3: interrupt + follow-up text using the ! prefix.
-		// Escape → sleep(300 ms) → send text. The busy turn must be aborted
-		// (well before `sleep 600` could finish), and the follow-up must land.
+		// Step 1: `!text` aborts the running bash call, then the text is submitted
+		// as a fresh user message. Verified from the child's session (not the
+		// pane, where the token could merely sit unsubmitted in the editor).
+		await makeBusy(7);
 		const interruptToken = `after-interrupt-${Date.now()}`;
 		const interruptSend = await callAgentSendTool(harness, agentId, `!${interruptToken}`, 60_000);
 		assert.equal(interruptSend.payload.ok, true, `interrupt agent-send should succeed: ${JSON.stringify(interruptSend.payload)}`);
+		await waitFor(
+			"child session: aborted bash result followed by a user message with the follow-up token",
+			async () => {
+				const messages = (await readSessionEntriesFromFile(childSessionPath))
+					.filter((e) => e.type === "message" && e.message)
+					.map((e) => e.message);
+				const abortedIdx = messages.findIndex(
+					(m) => m.role === "toolResult" && m.toolName === "bash" && m.isError && /aborted/i.test(messageText(m)),
+				);
+				return (
+					abortedIdx >= 0 &&
+					messages.slice(abortedIdx + 1).some((m) => m.role === "user" && messageText(m).includes(interruptToken))
+				);
+			},
+			{ timeoutMs: 60_000, intervalMs: 500 },
+		);
 
-		// The follow-up token MUST appear in the child's real backlog.log file.
-		// Without the 300 ms sleep the token can be dropped in the interrupt-
-		// handler race; this assertion would time out, catching the regression.
-		await waitForBacklogContains(harness, agentId, abortedRe, 60_000);
-		await waitForBacklogContains(harness, agentId, interruptToken, 60_000);
-
-		// Step 4: cleanup — bare "!" (interrupt-only, no text) sends /quit.
-		// The bare-interrupt path skips the 300 ms sleep; this confirms that the
-		// no-follow-up branch is handled cleanly (no dangling send, no extra sleep).
+		// Step 2: `!/quit` while steering is queued. The abort restores the queued
+		// text into the child's editor; the slash command must still run alone.
+		await makeBusy(8);
+		const queuedSend = await callAgentSendTool(harness, agentId, `queued-steer-${Date.now()}`, 60_000);
+		assert.equal(queuedSend.payload.ok, true, `queued agent-send should succeed: ${JSON.stringify(queuedSend.payload)}`);
 		const quitSend = await callAgentSendTool(harness, agentId, "!/quit", 60_000);
 		assert.equal(quitSend.payload.ok, true, `quit agent-send should succeed: ${JSON.stringify(quitSend.payload)}`);
 		await waitForAgent(harness, agentId, { terminal: true, timeoutMs: 120_000 });

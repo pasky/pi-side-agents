@@ -358,5 +358,5 @@ Input:
 
 Prefix rules:
 
-- `!` — send Escape first (Pi's abort key: stops the running turn/tool; queued steering messages are restored into the editor and get submitted together with the follow-up); if there is more text after `!`, wait ~300ms, then send it.
+- `!` — send Escape first (Pi's default `app.interrupt` binding: stops the running turn/tool; a remapped binding is not honored); if there is more text after `!`, wait ~300ms, then send it. Pi restores queued steering messages into the editor on abort: plain follow-up text is submitted together with them, while a `/` command (e.g. `!/quit`) first clears the editor with a single Ctrl+C so the command runs alone.
 - `/` — forwarded as-is; Pi interprets it as a slash command.
